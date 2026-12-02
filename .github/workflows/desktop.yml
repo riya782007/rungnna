@@ -78,6 +78,28 @@ jobs:
         with: { node-version: 22, cache: npm }
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
+      - name: Verify Android release signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$KEYSTORE_B64" || -z "$KEYSTORE_PASSWORD" || -z "$KEY_ALIAS" || -z "$KEY_PASSWORD" ]]; then
+            echo "::error::Configure all four Android release signing secrets before publishing."
+            exit 1
+          fi
+          umask 077
+          store="$RUNNER_TEMP/rungnna-release.jks"
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$store"
+          fingerprint=$(keytool -exportcert -keystore "$store" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" | sha256sum)
+          if [[ "${fingerprint%% *}" == "487312e30eeb310433889ca6bd51ca5a8a77b41e8a51e2c0d778468c038f63b3" ]]; then
+            echo "::error::The public test key cannot sign a production APK."
+            exit 1
+          fi
+          echo "KEYSTORE_FILE=$store" >> "$GITHUB_ENV"
       - name: Build the web app (same build as the website)
         run: |
           npm ci
@@ -87,14 +109,10 @@ jobs:
         env:
           APP_VERSION: ${{ needs.version.outputs.v }}
           APP_VERSION_CODE: ${{ needs.version.outputs.code }}
-          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           rm -rf web android && cp -r ../dist web
           npm install --no-audit --no-fund
           npx cap add android
-          # private key from repository secrets when set; otherwise the committed test key
-          if [ -n "$KEYSTORE_B64" ]; then echo "$KEYSTORE_B64" | base64 -d > "$PWD/release.jks"; echo "KEYSTORE_FILE=$PWD/release.jks" >> "$GITHUB_ENV";
-          else echo "KEYSTORE_FILE=$PWD/rungnna-test.jks" >> "$GITHUB_ENV"; fi
       - name: Permissions, version, signing
         working-directory: mobile
         env:
@@ -106,9 +124,9 @@ jobs:
       - name: Build APK
         working-directory: mobile/android
         env:
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || 'rungnna-test' }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'rungnna' }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD || 'rungnna-test' }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
@@ -138,7 +156,8 @@ jobs:
             Windows may show "Windows protected your PC" the first time (not code-signed yet): **More info → Run anyway**.
 
             **Android phone**
-            - `Rungnna-Shop-OS-${{ needs.version.outputs.v }}.apk`: open it on the phone and allow "Install unknown apps" for your browser / Files app.
+            - For billing, stock and labels with a home-screen icon, open https://rungnnashopos.vercel.app in Chrome and choose **Install app** or **Add to Home screen**. Send this link through WhatsApp.
+            - The native APK is for features such as direct Bluetooth printing. Download the APK from this release using Chrome, then open the downloaded file. Android checks the installation permission of whichever app opens the file. If a previous installation used the test signing key, Android requires a fresh installation with the release key. Confirm sync and back up local data before removing the older app.
 
             Bluetooth stickers: Labels → Printer settings → Print labels using **TSC / TSPL** → **Connect Bluetooth printer**.
           files: out/*

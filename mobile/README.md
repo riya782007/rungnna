@@ -10,11 +10,11 @@ The same app as the website, built as an Android app with Capacitor. The Android
 - **Bluetooth stickers:** Labels → Printer settings → TSC / TSPL → **Connect Bluetooth printer**. Needs a BLE label printer that speaks TSPL.
 
 ## Signing
-`rungnna-test.jks` (passwords `rungnna-test`, alias `rungnna`) is a **test key**, so test builds update over each other. Before giving the app to staff, make a private key and add repository secrets:
+`rungnna-test.jks` (passwords `rungnna-test`, alias `rungnna`) is a **test key**, so test builds update over each other. The public release workflow requires a private key and all four repository secrets:
 - `ANDROID_KEYSTORE_BASE64` (the .jks, base64)
 - `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`
 
-Changing the key means uninstalling the test app once. Sync first so nothing is lost.
+Changing the key requires a fresh installation. Verify sync and back up local data before removing a test-key installation.
 
 ## Updates
 Like the Windows app, the Android app downloads each new website version by itself (`android-src/RjUpdatePlugin.java`), shows **Update**, and rolls back a version that fails to start. A new APK is only needed when the app itself changes.
