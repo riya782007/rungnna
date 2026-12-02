@@ -23,6 +23,7 @@ import { Head, Thumb } from "../components/common";
 import { VoiceNotes } from "../components/Voice";
 import { InvoiceSheet, PrintBill, type PrintFormat } from "../components/Invoice";
 import { DeleteEstimates } from "../components/DeleteEstimates";
+import { saleLevel, neighbours, rememberNav, NAV_KEY } from "../lib/bill-nav";
 
 export default function Bills({ args }: { args: string[] }) {
   return args[0] ? <BillView id={args[0]} /> : <BillList />;
@@ -39,6 +40,7 @@ function BillList() {
   const [range, setRange] = useState(0);
   const [type, setType] = useState<"" | BillType>("");
   const [status, setStatus] = useState<"" | Bill["status"]>("");
+  const [level, setLevel] = useState<"" | "retail" | "wholesale">("");
   const [q, setQ] = useState("");
   const [sel, setSel] = useState<Set<string>>(new Set());
   const [del, setDel] = useState<Bill[] | null>(null);
@@ -52,7 +54,7 @@ function BillList() {
      customer name, mobile or bill number is typed, and the totals are not shown. */
   const all = can(me, "bills.all");
   const searchOnly = !all && q.trim().length < 3;
-  const list = searchOnly ? [] : bills.filter(b => inStore(b) && visibleBill(b, open) && (!type || b.bill_type === type) && (!status || b.status === status) &&
+  const list = searchOnly ? [] : bills.filter(b => inStore(b) && visibleBill(b, open) && (!type || b.bill_type === type) && (!status || b.status === status) && (!level || saleLevel(b) === level) &&
     (!q || (b.no + " " + b.party_name + " " + b.party_phone).toLowerCase().includes(q.toLowerCase())));
   const discountCredits = new Map<string, number>();
   for (const note of bills) {
@@ -75,7 +77,9 @@ function BillList() {
   // a saved bill with a customer can be ticked for its parcel slips (owner, 6 Nov), besides merging
   const slipable = (b: Bill) => b.status === "final" && !b.deleted && !!b.no && !!b.party_name?.trim() && b.bill_type !== "return";
   const tickable = (b: Bill) => (canBill && (mergeable(b) || slipable(b))) || (manage && b.bill_type === "estimate");
-  useEffect(() => { setSel(new Set()); }, [range, type, status, q]);
+  useEffect(() => { setSel(new Set()); }, [range, type, status, level, q]);
+  const byLevel = (l: "retail" | "wholesale") => { const xs = fin.filter(b => saleLevel(b) === l); return { n: xs.length, net: xs.reduce((a, b) => a + b.net, 0), paid: xs.reduce((a, b) => a + b.paid, 0) }; };
+  const ws = byLevel("wholesale"), rt = byLevel("retail");
   const toggle = (id: string) => setSel(s => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n; });
   return (
     <div>
@@ -84,10 +88,11 @@ function BillList() {
         {manage && <DeleteButton className="btn bad" onDelete={() => setDelAll(true)}>Delete all estimates</DeleteButton>}
         <button className="btn p" onClick={() => go("bill")}><Icon n="plus" size={18} />New bill</button>
       </Head>
-      {all && <div className={"grid " + (open ? "g4" : "g3")} style={{ marginBottom: 12 }}>
+      {all && <div className="grid g4" style={{ marginBottom: 12 }}>
         <div className="tile"><div className="k">Sales</div><div className="v">{rupees(sum(b => b.net))}</div><div className="xs mut">{fin.length} bills{cns.length ? ` · returns ${rupees(cns.reduce((a, b) => a + b.net, 0))}` : ""}</div></div>
         <div className="tile"><div className="k">GST invoices</div><div className="v">{rupees(fin.filter(b => b.bill_type === "gst").reduce((a, b) => a + b.net, 0))}</div><div className="xs mut">GST {rupees(sum(b => b.gst))}</div></div>
         {open && <div className="tile"><div className="k">Estimates</div><div className="v">{rupees(fin.filter(b => b.bill_type === "estimate").reduce((a, b) => a + b.net, 0))}</div><div className="xs mut">{fin.filter(b => b.bill_type === "estimate").length} bills</div></div>}
+        <div className="tile"><div className="k">Wholesale · Retail</div><div className="v" style={{ fontSize: "1.05em" }}>{rupees(ws.net)} · {rupees(rt.net)}</div><div className="xs mut">{ws.n} + {rt.n} bills · received {rupees(ws.paid)} + {rupees(rt.paid)}</div></div>
         <div className="tile"><div className="k">Credit given</div><div className="v" style={{ color: "var(--rose)" }}>{rupees(sum(b => Math.max(0, balanceDue(b))))}</div><div className="xs mut">{sum(b => b.total_qty)} pieces sold</div></div>
       </div>}
       <div className="card pad stack" style={{ marginBottom: 12 }}>
@@ -96,6 +101,7 @@ function BillList() {
           <select className="in" style={{ width: "auto" }} value={type} onChange={e => setType(e.target.value as any)}>
             <option value="">All types</option><option value="gst">GST invoices</option>{open && <option value="estimate">Estimates</option>}<option value="challan">Challans</option><option value="return">Credit notes</option></select>
           <select className="in" style={{ width: "auto" }} value={status} onChange={e => setStatus(e.target.value as any)}><option value="">All status</option><option value="final">Final</option><option value="hold">On hold</option><option value="merged">Merged / invoiced</option><option value="void">Cancelled</option>{open && <option value="converted">Converted</option>}</select>
+          <select className="in" style={{ width: "auto" }} aria-label="Retail or wholesale" value={level} onChange={e => setLevel(e.target.value as any)}><option value="">Retail + wholesale</option><option value="wholesale">Wholesale only</option><option value="retail">Retail only</option></select>
           <input className="in grow" autoFocus={!all} placeholder={all ? "Bill no, customer, phone" : "Type customer name, mobile or bill no. to find the bill"} value={q} onChange={e => setQ(e.target.value)} />
         </div>
         {canBill && <div className="row"><SelectAll ids={list.filter(tickable).map(b => b.id)} selected={sel} onChange={setSel} label="Select all eligible bills shown" />
@@ -112,9 +118,9 @@ function BillList() {
       <div className="card tw"><table>
         <thead><tr>{canBill && <th style={{ width: 36 }} />}<th>Bill</th><th>Customer</th><th>When</th><th className="r">Pcs</th><th className="r">Net</th><th className="r">Due</th><th>Status</th></tr></thead>
         <tbody>{list.map(b => (
-          <tr key={b.id} className="click" onClick={() => go(b.status === "hold" ? "bill/" + b.id : "bills/" + b.id)}>
+          <tr key={b.id} className="click" onClick={() => { rememberNav(list.filter(x => x.status !== "hold").map(x => x.id)); go(b.status === "hold" ? "bill/" + b.id : "bills/" + b.id); }}>
             {canBill && <td onClick={e => e.stopPropagation()}>{tickable(b) && <input type="checkbox" style={{ width: 18, height: 18 }} checked={sel.has(b.id)} onChange={() => toggle(b.id)} aria-label={"Select " + (b.no || "held bill")} />}</td>}
-            <td className="mono">{(open || b.bill_type !== "gst") && <span className={"pill " + (b.bill_type === "gst" ? "ok" : b.bill_type === "return" ? "bad" : b.bill_type === "challan" ? "warn" : "")}>{docShort(b)}</span>} {b.no || "—"}</td>
+            <td className="mono">{(open || b.bill_type !== "gst") && <span className={"pill " + (b.bill_type === "gst" ? "ok" : b.bill_type === "return" ? "bad" : b.bill_type === "challan" ? "warn" : "")}>{docShort(b)}</span>} {b.no || "—"} <span className={"pill " + (saleLevel(b) === "retail" ? "warn" : "")} title={saleLevel(b) === "retail" ? "Made at the retail rate" : "Made at the wholesale rate"}>{saleLevel(b) === "retail" ? "RETAIL" : "WS"}</span></td>
             <td>{b.party_name || "Walk-in"}<div className="xs mut">{b.party_phone}</div></td>
             <td className="xs">{when(b.at)}</td><td className="r mono">{b.total_qty}</td>
             <td className="r mono b" style={b.bill_type === "return" ? { color: "var(--ok)" } : undefined}>{b.bill_type === "return" ? "−" : ""}{shownNet(b.net, b, rupees)}</td>
@@ -213,6 +219,18 @@ function BillView({ id }: { id: string }) {
   const [conv, setConv] = useState(false);
   useEffect(() => { getShop().then(setShop); }, []);
   const openP = usePrivate();
+  const nav = useMemo(() => { try { return neighbours(JSON.parse(sessionStorage.getItem(NAV_KEY) || "[]"), id); } catch { return {}; } }, [id]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || printing || document.querySelector(".modal, dialog[open]")) return;
+      const t = e.target as HTMLElement | null;
+      if (t && (t.closest("input, textarea, select, [contenteditable=true]"))) return;
+      const to = e.key === "ArrowRight" ? nav.newer : e.key === "ArrowLeft" ? nav.older : undefined;
+      if (to) { e.preventDefault(); go("bills/" + to); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [nav, printing]);
   if (!b) return <div className="card pad">Loading…</div>;
   if (!inStore(b) || !visibleBill(b, openP)) return <div className="card empty"><b>Not available</b>This bill can't be opened here.</div>;
   const d = isSale(b) ? due(b) - outstandingDiscountCredit(related.filter(x => inStore(x))) : 0;
@@ -235,6 +253,10 @@ function BillView({ id }: { id: string }) {
   return (
     <div>
       <Head eyebrow={docName(b)} title={b.no || "Draft"} sub={`${b.party_name || "Walk-in"} · ${when(b.at)} · ${b.status === "void" ? "CANCELLED" : statusText(b)}${b.price_level === "retail" ? " · RETAIL" : ""}`}>
+        {(nav.older || nav.newer) && <div className="row" style={{ gap: 4 }} role="group" aria-label="Other bills in the list">
+          <button className="btn" disabled={!nav.older} title="Previous bill (← key)" onClick={() => nav.older && go("bills/" + nav.older)}>‹ Prev</button>
+          <button className="btn" disabled={!nav.newer} title="Next bill (→ key)" onClick={() => nav.newer && go("bills/" + nav.newer)}>Next ›</button>
+        </div>}
         <button className="btn" onClick={() => setPrinting("a5")}>Print A5</button>
         <button className="btn" onClick={async () => setPrinting(await getSetting<PrintFormat>("thermal_width", "80mm"))}>Thermal</button>
         <button className="btn" onClick={() => setPrinting("packing")}>Packing slip</button>

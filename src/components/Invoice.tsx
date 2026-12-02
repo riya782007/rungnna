@@ -87,7 +87,7 @@ export function InvoiceSheet({ b, shop, format, copy, feed = 0 }: { b: Bill; sho
           {b.salesman ? <><br /><b>Salesman:</b> {b.salesman}</> : null}{b.helper ? <><br /><b>Helper:</b> {b.helper}</> : null}{b.packed_by ? <><br /><b>Packed by:</b> {b.packed_by}</> : null}{b.checked_by ? <><br /><b>Rechecked by:</b> {b.checked_by}</> : null}
           {b.return_of_no ? <><br /><b>Against:</b> {b.return_of_no}</> : null}
           {b.merged_from?.length ? <><br /><b>Covers:</b> {b.merged_from.length} earlier {b.merged_from.length > 1 ? "documents" : "document"}</> : null}</div>
-        <div><b>Party:</b> {b.party_name || "Cash"}{b.party_phone ? " · " + b.party_phone : ""}{b.party_gstin ? <><br /><b>GSTIN:</b> {b.party_gstin}</> : null}{b.party_address ? <><br />{b.party_address}</> : null}{taxDoc && pos ? <><br /><b>Place of supply:</b> {pos}-{GST_STATES[pos]}</> : b.party_state ? <><br /><b>State:</b> {b.party_state}</> : null}</div>
+        <div><b>Party:</b> {b.party_name || "Cash"}{b.party_phone && !estimate ? " · " + b.party_phone : ""}{b.party_gstin ? <><br /><b>GSTIN:</b> {b.party_gstin}</> : null}{b.party_address ? <><br />{b.party_address}</> : null}{taxDoc && pos ? <><br /><b>Place of supply:</b> {pos}-{GST_STATES[pos]}</> : b.party_state ? <><br /><b>State:</b> {b.party_state}</> : null}</div>
       </div>
       <table className={"inv-t" + (thermal && !b.items.some(l => l.pkts) ? " no-pkt" : "")}>
         {/* the slip (owner, 27 Oct, photo of estimate EST/26CUJE0005): the blank heading over the item column read as

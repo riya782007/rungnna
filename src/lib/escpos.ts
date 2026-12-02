@@ -66,7 +66,8 @@ export function receiptLines(b: Bill, shop: Shop, width = 48): Line[] {
   add(`${docName(b)} No: ${b.no || "(draft)"}${estimate && b.inv_no ? " - Invoice No: " + b.inv_no : ""}`, { bold: true });
   add("Date: " + new Date(b.at).toLocaleString("en-IN", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }));
   for (const [k, v] of [["Salesman", b.salesman], ["Helper", b.helper], ["Packed by", b.packed_by], ["Rechecked by", b.checked_by], ["Against", b.return_of_no]] as const) if (v) many(`${k}: ${v}`);
-  many(`Party: ${b.party_name || "Cash"}${b.party_phone ? " - " + b.party_phone : ""}`, { bold: true });
+  // Owner, 2 Dec 14:17 (voice): the estimate goes away with the customer — no mobile number on it; the cash slip keeps it
+  many(`Party: ${b.party_name || "Cash"}${b.party_phone && !estimate ? " - " + b.party_phone : ""}`, { bold: true });
   if (b.party_gstin) add("GSTIN: " + b.party_gstin);
   if (b.party_address) many(b.party_address);
   const pos = taxDoc ? placeCode(b.party_gstin, b.party_state || shop.state) : "";

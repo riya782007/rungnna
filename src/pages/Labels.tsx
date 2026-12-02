@@ -195,6 +195,10 @@ export default function Labels({ args }: { args: string[] }) {
   const [lastJob, setLastJob] = useState<Job | null>(null);
   const [qty, setQty] = useState("1");
   const [photoPrompt, setPhotoPrompt] = useState(false);
+  /* Owner, 2 Dec 18:40 (voice): "the update goes straight to the camera — for small items we don't want a picture,
+     let us bypass it". Asking for a photo before printing is now a choice kept on this computer, off unless ticked. */
+  const [askPhoto, setAskPhoto] = useState(false);
+  useEffect(() => { void getSetting<boolean>("label_ask_photo", false).then(v => setAskPhoto(!!v)); }, []);
   const [multiplier, setMultiplier] = useState(1);
   const [packets, setPackets] = useState("1");
   const [copies, setCopies] = useState("1");
@@ -287,7 +291,7 @@ export default function Labels({ args }: { args: string[] }) {
     if (!Number.isSafeInteger(n) || n < 1 || n > 5000 || !Number.isSafeInteger(packet) || packet < 1 || packet > 1000000) return toast("Check packet quantity and print quantity (1–5000)", true);
     if (!print && jobs.reduce((sum, j) => sum + j.copies, 0) + n > 5000) return toast("Print this queue before adding more than 5000 labels", true);
     if (addStock && (!Number.isSafeInteger(received) || received < 1 || received > 5000)) return toast("Enter 1–5000 physical packets received", true);
-    if (print && !skipPhoto && !(form.photo_id || form.photo_url)) {
+    if (print && askPhoto && !skipPhoto && !(form.photo_id || form.photo_url)) {
       setPhotoPrompt(true);
       document.getElementById("label-photo")?.querySelector("button")?.focus();
       return;
@@ -389,7 +393,8 @@ export default function Labels({ args }: { args: string[] }) {
             <div className="pad stack">
               <div id="label-photo" className="stack">
                 <ImageAssist product={form} disabled={queueBusy || printer.busy} onBusyChange={setPhotoBusy} onPhoto={photo_id => setForm(current => current.id === form.id ? { ...current, photo_id, photo_url: undefined } : current)} />
-                {photoPrompt && <div className="row" role="status"><span>{form.photo_id ? "Photo attached." : "Take a photo before printing?"}</span><button className="btn sm" disabled={photoBusy || queueBusy || printer.busy} onClick={() => void addJob(true, true)}>{form.photo_id ? "Print with photo" : "Print without photo"}</button></div>}
+                <label className="row xs mut"><input type="checkbox" checked={askPhoto} onChange={e => { setAskPhoto(e.target.checked); setPhotoPrompt(false); void setSetting("label_ask_photo", e.target.checked); }} /> Ask for a photo before printing (otherwise Print goes straight to the printer)</label>
+                {photoPrompt && askPhoto && <div className="row" role="status"><span>{form.photo_id ? "Photo attached." : "Take a photo before printing?"}</span><button className="btn sm" disabled={photoBusy || queueBusy || printer.busy} onClick={() => void addJob(true, true)}>{form.photo_id ? "Print with photo" : "Print without photo"}</button></div>}
               </div>
               {/* Owner, 6 Nov 20:44 + 20:54 (voice): "the barcode was cutting on top — every other day it goes up, down".
                   The roll sits a little differently from day to day; one tap moves every sticker's print up or down. */}

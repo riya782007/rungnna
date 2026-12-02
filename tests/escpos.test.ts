@@ -37,3 +37,13 @@ describe("text-mode roll bills", () => {
     expect(wrap("ABCDEFGHIJKLMNOP", 5)).toEqual(["ABCDE", "FGHIJ", "KLMNO", "P"]);
   });
 });
+
+/* Owner, 2 Dec 14:17 (voice): the estimate goes away with the customer — no mobile on it; the cash slip keeps it. */
+describe("customer mobile on estimates", () => {
+  it("is left off the estimate, kept on the cash slip and on invoices", () => {
+    const est = bill("estimate", 3), inv = bill("gst", 3);
+    expect(receiptLines(est, shop, 48).map(l => l.t).join("\n")).not.toContain("7417883758");
+    expect(slipLines(est, shop, { kind: "cash" }).map(l => l.t).join("\n")).toContain("7417883758");
+    expect(receiptLines(inv, shop, 48).map(l => l.t).join("\n")).toContain("7417883758");
+  });
+});
