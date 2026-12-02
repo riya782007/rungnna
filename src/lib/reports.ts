@@ -1,8 +1,8 @@
 import { db, type Bill, type BillLine, type Product, type Voucher } from "./db";
-import { due, isReturn, isSale, taxLines, getShop } from "./billing";
+import { due, isReturn, isSale, taxLines, isDiscountCredit, docName, getShop } from "./billing";
 import { localDay } from "./ledger";
 import { isEstimate, isOpen } from "./privacy";
-import { currentStore, inStore } from "./scope";
+import { currentStore, inStore, MAIN_STORE } from "./scope";
 
 export type Range = { from: string; to: string; store?: string };
 export type ReportRow = Record<string, string | number>;
@@ -19,7 +19,7 @@ export async function reportData(r: Range) {
   const store = r.store ?? currentStore();
   const scoped = (row: { store_id?: string | null }) => store === "all" || inStore(row, store);
   const rackIds = new Set((await db.locations.filter(scoped).toArray()).map(l => l.id));
-  const [bills, parties, products, stock, moves, vouchers, returnsRows] = await Promise.all([
+  const [bills, parties, products, stock, moves, vouchers, returnsRows, stores] = await Promise.all([
     db.bills.filter(b => scoped(b) && inRange(b.at, r)).toArray(),
     db.parties.toArray(),
     db.products.toArray(),
@@ -27,11 +27,22 @@ export async function reportData(r: Range) {
     db.movements.filter(scoped).toArray(),
     db.vouchers.filter(v => scoped(v) && inRange(v.at, r)).toArray(),
     db.purchase_returns.filter(x => scoped(x) && inRange(x.at, r)).toArray(),
+    db.stores.toArray(),
   ]);
   const pmap = new Map(parties.map(p => [p.id, p]));
   const prod = new Map(products.map(p => [p.id, p]));
   const rowsFor = (bs: Bill[]) => bs.flatMap(b => b.items.map(l => ({ b, l, p: l.product_id ? prod.get(l.product_id) : undefined })));
   const saleBills = bills.filter(sales), returnBills = bills.filter(returns);
+  const companyNames = new Map(stores.map(s => [s.id, s.name]));
+  const salesRegister = [...saleBills, ...returnBills].sort((a, b) => a.at.localeCompare(b.at)).map(b => {
+    const sign = isReturn(b) ? -1 : 1;
+    return {
+      date: localDay(b.at), company: companyNames.get(b.store_id || MAIN_STORE) || "", document: b.no,
+      type: isDiscountCredit(b) ? "Commercial discount" : docName(b), against: b.return_of_no || "",
+      customer: b.party_name || "Walk-in", mobile: b.party_phone || "", qty: sign * b.total_qty,
+      net: sign * b.net, gst: sign * b.gst, paid: sign * b.paid,
+    };
+  });
   const lines = rowsFor(saleBills), returnLines = rowsFor(returnBills);
   const by = (key: (b: Bill, l?: BillLine, p?: Product) => string, value: (b: Bill, l?: BillLine, p?: Product) => number) => {
     const m = new Map<string, ReportRow>();
@@ -60,7 +71,8 @@ export async function reportData(r: Range) {
   const expense = vouchers.filter((v: Voucher) => !v.deleted && v.type === "expense").reduce((a, v) => a + v.amount, 0);
   const saleTotal = saleBills.reduce((a, b) => a + b.net, 0);
   const returnTotal = returnBills.reduce((a, b) => a + b.net, 0);
-  const pl = [{ name: "Sales", amount: saleTotal }, { name: "Returns", amount: -returnTotal }, { name: "COGS", amount: -cogs }, { name: "Expenses", amount: -expense }, { name: "Profit", amount: saleTotal - returnTotal - cogs - expense }];
+  const discountTotal = returnBills.filter(isDiscountCredit).reduce((a, b) => a + b.net, 0);
+  const pl = [{ name: "Sales", amount: saleTotal }, { name: "Returns", amount: discountTotal - returnTotal }, ...(discountTotal ? [{ name: "Post-sale discounts", amount: -discountTotal }] : []), { name: "COGS", amount: -cogs }, { name: "Expenses", amount: -expense }, { name: "Profit", amount: saleTotal - returnTotal - cogs - expense }];
   const valuation = stock.filter(c => c.qty).map(c => {
     const p = prod.get(c.product_id);
     return { rack: c.loc_id, code: p?.code || "", item: [p?.item, p?.style, p?.color].filter(Boolean).join(" · "), qty: c.qty, cost: p?.cost || 0, rate: p?.rate || 0, cost_value: c.qty * (p?.cost || 0), rate_value: c.qty * (p?.rate || 0) };
@@ -78,7 +90,7 @@ export async function reportData(r: Range) {
      packing, inclusive rates and per-line GST rates included); credit notes against tax invoices are subtracted. */
   const shopHsn = (await getShop()).hsn || "7117";
   const gstr = new Map<string, { type: string; hsn: string; gst_pct: number; taxable: number; cgst: number; sgst: number; igst: number; gst: number; invoices: number; credit_notes: number }>();
-  const taxDocs = [...saleBills.filter(b => b.bill_type === "gst"), ...returnBills.filter(b => b.src_type === "gst")];
+  const taxDocs = [...saleBills.filter(b => b.bill_type === "gst"), ...returnBills.filter(b => b.src_type === "gst" && !isDiscountCredit(b))];
   for (const b of taxDocs) {
     const sign = b.bill_type === "return" ? -1 : 1, type = b.party_gstin ? "B2B" : "B2C", seen = new Set<string>();
     for (const t of taxLines(b, shopHsn)) {
@@ -90,7 +102,7 @@ export async function reportData(r: Range) {
       gstr.set(k, row);
     }
   }
-  return { byDay, byMonth, byHour, byItem, byParty, byArea, bySalesman, byHelper, valuation, dead, pl, gstr: [...gstr.values()], supplierReturns: returnsRows, dues: saleBills.reduce((a, b) => a + Math.max(0, due(b)), 0) };
+  return { salesRegister, byDay, byMonth, byHour, byItem, byParty, byArea, bySalesman, byHelper, valuation, dead, pl, gstr: [...gstr.values()], supplierReturns: returnsRows, dues: saleBills.reduce((a, b) => a + Math.max(0, due(b)), 0) };
 }
 
 export function csv(rows: ReportRow[]) {

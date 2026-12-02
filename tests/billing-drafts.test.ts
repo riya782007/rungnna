@@ -1,8 +1,8 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { db, deviceId } from "../src/lib/db";
+import { db, deviceId, setSetting } from "../src/lib/db";
 import { DEFAULT_SHOP, newBill, fixLine } from "../src/lib/billing";
-import { parkBillingDraft, resumeBillingDraft } from "../src/lib/billing-drafts";
+import { parkBillingDraft, readActiveDraft, resumeBillingDraft } from "../src/lib/billing-drafts";
 import { setCode, unlock, lockNow } from "../src/lib/privacy";
 import { MAIN_STORE, setScope } from "../src/lib/scope";
 
@@ -50,4 +50,15 @@ it("updates held content before switching and refuses to overwrite a final docum
   expect(await resumeBillingDraft("gst")).toMatchObject({ id: invoice.id, party_name: "Changed customer", selected_box: 5, total_qty: 4 });
   await db.bills.update(invoice.id, { status: "final", no: "RJ/TEST" });
   await expect(parkBillingDraft(invoice, 2, DEFAULT_SHOP)).rejects.toThrow("Final documents");
+});
+
+
+it("keeps a legacy active draft in its company when the main company opens first", async () => {
+  const main = newBill("owner", DEFAULT_SHOP, "gst");
+  const side = { ...main, id: "other-draft", store_id: "other-company" };
+  await setSetting("draft_bill", side);
+  expect(await readActiveDraft(main.store_id)).toBeNull();
+  await setSetting("draft_bill", main);
+  expect(await readActiveDraft("other-company")).toEqual(side);
+  expect(await readActiveDraft(main.store_id)).toEqual(main);
 });

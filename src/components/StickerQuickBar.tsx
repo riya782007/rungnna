@@ -30,7 +30,7 @@ export async function saveLabelPatch(base: LabelCfg, patch: Partial<LabelCfg>): 
   return next;
 }
 
-export function StickerQuickBar({ cfg, onChange }: { cfg: LabelCfg; onChange?: (c: LabelCfg) => void }) {
+export function StickerQuickBar({ cfg, onChange, onSettings }: { cfg: LabelCfg; onChange?: (c: LabelCfg) => void; onSettings?: () => void }) {
   const { me } = useApp();
   const [tick, setTick] = useState("");
   const apply = async (patch: Partial<LabelCfg>, what: string) => {
@@ -97,7 +97,7 @@ export function StickerQuickBar({ cfg, onChange }: { cfg: LabelCfg; onChange?: (
             <button type="button" className="btn sm" title="Darker print" onClick={() => void apply({ density: Math.min(15, dark + 1) }, "Darker")}>+</button></span></>}
         <span className="grow" />
         {tick ? <span className="xs ok-text" role="status">✓ {tick} · saved</span> : <span className="xs mut">Saved on this computer as you tap</span>}
-        <a className="xs" href="#/labels">All printer settings</a>
+        {onSettings ? <button className="linkbtn xs" onClick={onSettings}>All printer settings</button> : <a className="xs" href="#/labels">All printer settings</a>}
       </div>
     </div>
   );

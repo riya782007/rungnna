@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { db, put, uid, now, type Location } from "../lib/db";
-import { inStore } from "../lib/scope";
+import { currentStore, inStore, MAIN_STORE } from "../lib/scope";
 import { useLocations } from "./common";
 import { toast } from "../lib/app";
 
@@ -25,15 +25,18 @@ const clean = (s: string) => s.trim().toUpperCase().replace(/^0+(?=\d)/, "");
 export async function ensureRack(floor: string, rack: string, box = ""): Promise<Location> {
   const f = clean(floor), r = clean(rack), b = clean(box);
   if (!f || !r) throw new Error("Choose the floor and type the rack number");
-  const code = rackCode(f, r, b);
-  const have = await db.locations.where("code").equals(code).first();   // codes are unique: one row per code
+  const prefix = currentStore() === MAIN_STORE ? "" : currentStore().slice(-6) + "/";
+  const code = prefix + rackCode(f, r, b);
+  const have = await db.locations.where("code").equals(code).first()
+    || await db.locations.where("code").equals(rackCode(f, r, b)).filter(l => inStore(l)).first();
   if (have && !have.deleted && inStore(have)) return have;
   if (have && have.deleted && inStore(have)) return put("locations", { ...have, deleted: 0 });   // a removed rack used again
   if (have) throw new Error(`${code} belongs to another store`);
-  return put("locations", { id: uid(), code, floor: f, rack: r, box: b, name: "", kind: "rack", updated_at: now() } as Location);
+  return put("locations", { id: uid(), code, floor: f, rack: r, box: b, name: "", kind: f === "GD" ? "godown" : "rack", updated_at: now() } as Location);
 }
 
 export function RackPicker({ value, onChange, label = "Location" }: { value: string; onChange: (id: string) => void; label?: string }) {
+  const listId = useId();
   const locs = useLocations();
   const cur = locs.find(l => l.id === value);
   const [floor, setFloor] = useState(cur?.floor || "1");
@@ -44,9 +47,9 @@ export function RackPicker({ value, onChange, label = "Location" }: { value: str
   const racks = useMemo(() => [...new Set(locs.filter(l => l.kind !== "bucket" && l.floor === floor && l.rack).map(l => l.rack))]
     .sort((a, b) => a.localeCompare(b, undefined, { numeric: true })), [locs, floor]);
   const boxes = useMemo(() => locs.filter(l => l.floor === floor && l.rack === clean(rack) && l.box).map(l => l.box), [locs, floor, rack]);
-  const exists = !!rack.trim() && locs.some(l => l.code === rackCode(floor, clean(rack), clean(box)));
+  const exists = !!rack.trim() && locs.some(l => l.floor === floor && l.rack === clean(rack) && (l.box || "") === clean(box));
 
-  // a rack is chosen (and made, if new) when the number is finished: on leaving the box, Enter, or picking a floor
+  // Commit the rack when its number is finished, on blur or Enter.
   const commit = async (f = floor, r = rack, b = box) => {
     if (!r.trim()) { onChange(""); return; }
     try { const l = await ensureRack(f, r, b); if (l.id !== value) onChange(l.id); }
@@ -59,15 +62,15 @@ export function RackPicker({ value, onChange, label = "Location" }: { value: str
       <span>{label}</span>
       <div className="row" style={{ gap: 6, flexWrap: "nowrap" }}>
         <select className="in" aria-label="Floor" value={floor} style={{ flex: "1 1 40%" }}
-          onChange={e => { setFloor(e.target.value); if (rack.trim()) void commit(e.target.value); }}>
+          onChange={e => { setFloor(e.target.value); setRack(""); setBox(""); onChange(""); }}>
           {FLOORS.map(([k, n]) => <option key={k} value={k}>{n}</option>)}
         </select>
-        <input className="in mono" aria-label="Rack" placeholder="Rack" inputMode="numeric" list={"racks-" + floor} value={rack} style={{ flex: "1 1 30%", minWidth: 0 }}
+        <input className="in mono" aria-label="Rack" placeholder="Rack" inputMode="numeric" list={listId + "-racks"} value={rack} style={{ flex: "1 1 30%", minWidth: 0 }}
           onChange={e => setRack(e.target.value.toUpperCase())} onBlur={() => void commit()} onKeyDown={key} />
-        <datalist id={"racks-" + floor}>{racks.map(r => <option key={r} value={r} />)}</datalist>
-        <input className="in mono" aria-label="Box (optional)" placeholder="Box" list={"boxes-" + floor} value={box} style={{ flex: "1 1 25%", minWidth: 0 }}
+        <datalist id={listId + "-racks"}>{racks.map(r => <option key={r} value={r} />)}</datalist>
+        <input className="in mono" aria-label="Box (optional)" placeholder="Box" list={listId + "-boxes"} value={box} style={{ flex: "1 1 25%", minWidth: 0 }}
           onChange={e => setBox(e.target.value.toUpperCase())} onBlur={() => void commit()} onKeyDown={key} />
-        <datalist id={"boxes-" + floor}>{[...new Set(boxes)].map(b => <option key={b} value={b} />)}</datalist>
+        <datalist id={listId + "-boxes"}>{[...new Set(boxes)].map(b => <option key={b} value={b} />)}</datalist>
       </div>
       <span className="xs mut">{rack.trim() ? `${rackCode(floor, clean(rack), clean(box))}${exists ? "" : " · new rack, added when chosen"}` : `${racks.length} rack${racks.length === 1 ? "" : "s"} on this floor · type any number for a new one`}</span>
     </div>

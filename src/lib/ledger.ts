@@ -1,6 +1,6 @@
 import { inStore, storeStock, currentStore, MAIN_STORE } from "./stores";
 import { db, put, uid, now, deviceId, getSetting, setSetting, type Bill, type Party, type Payment, type Receipt } from "./db";
-import { due, fy, counterCode, isSale, isReturn, type Shop } from "./billing";
+import { due, fy, counterCode, isSale, isReturn, isDiscountCredit, outstandingDiscountCredit, type Shop } from "./billing";
 import { rupees } from "./format";
 import { isOpen, isEstimate } from "./privacy";
 import { Pdf, fit } from "./pdf";
@@ -28,7 +28,7 @@ export async function ledger(party: Party): Promise<{ entries: Entry[]; balance:
   if (party.opening_balance) raw.push({ at: "0000", kind: "opening", ref: "Opening balance", debit: Math.max(0, party.opening_balance), credit: Math.max(0, -party.opening_balance) });
   const bills = all.filter(counted);
   for (const c of all.filter(creditNote)) {
-    raw.push({ at: c.at, kind: "return", ref: c.no + (c.return_of_no ? " · return of " + c.return_of_no : ""), id: c.id, debit: 0, credit: c.net, note: `${c.total_qty} pcs back` });
+    raw.push({ at: c.at, kind: "return", ref: c.no + (c.return_of_no ? (isDiscountCredit(c) ? " · discount on " : " · return of ") + c.return_of_no : ""), id: c.id, debit: 0, credit: c.net, note: isDiscountCredit(c) ? c.remarks : `${c.total_qty} pcs back` });
     if (c.paid) raw.push({ at: c.at, kind: "refund", ref: "Refund on " + c.no, id: c.id, debit: c.paid, credit: 0 });
   }
   for (const b of bills) {
@@ -64,7 +64,8 @@ export async function receive(party: Party, amount: number, mode: Payment["mode"
   await db.transaction("rw", [db.bills, db.receipts, db.outbox], async () => {
     for (const b of bills) {
       if (left <= 0) break;
-      const d = due(b); if (d <= 0) continue;
+      const credits = await db.bills.where("return_of").equals(b.id).filter(creditNote).toArray();
+      const d = due(b) - outstandingDiscountCredit(credits); if (d <= 0) continue;
       const a = Math.min(d, left); left -= a;
       allocations.push({ bill_id: b.id, bill_no: b.no, amount: a });
       await put("bills", { ...b, payments: [...b.payments, { mode, amount: a, ref: "RCPT " + no, at }], paid: b.paid + a });

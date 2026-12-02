@@ -4,7 +4,7 @@ import { blankProduct, findByKey, saveProduct, itemMap, normUnit, productKey, re
 import { newPurchase, lineOf, finalizePurchase } from "./stockin";
 import { readCount, readPacketSize } from "./purchase-quantities";
 import { moneyInput } from "./pos";
-import { requirePerm } from "./scope";
+import { inStore, requirePerm } from "./scope";
 import { vendorCost } from "./vendors";
 import { getRule, priceFromCost, evenRate, retailFromRate, type PricingRule } from "./pricing";
 
@@ -254,17 +254,19 @@ export async function preparePhotoRows(rows: PhotoRow[], supplierId: string, fal
 /** Same copy count as the saved purchase: explicit PRINT QTY, otherwise one per packet. */
 export const labelCountFor = (rows: { qty: number; pack?: number; print_qty?: number }[]) => rows.reduce((n, r) => n + (r.print_qty ?? Math.ceil(r.qty / (r.pack || 1))), 0);
 
-export async function savePhotoPurchase(rows: PhotoRow[], input: { by: string; rack: string; supplierId: string; billNo: string; photoId?: string; note: string; invoiceTotal?: string }): Promise<Purchase> {
+export async function savePhotoPurchase(rows: PhotoRow[], input: { by: string; rack: string; supplierId: string; billNo: string; photoId?: string; note: string; invoiceTotal?: string; labelMultiplier?: number }): Promise<Purchase> {
   requirePerm("purchases.photo", "saving purchase bill photos");
   const checked = validatePhotoRows(rows);
-  if (labelCountFor(checked) > 5000) throw new Error("Purchase exceeds the 5000-label batch limit. Reduce stickers or split it before saving.");
+  const multiplier = input.labelMultiplier ?? 1;
+  if (![1, 2, 3].includes(multiplier)) throw new Error("Choose a sticker multiplier from 1 to 3");
+  if (labelCountFor(checked) * multiplier > 5000) throw new Error("Purchase exceeds the 5000-label batch limit. Reduce stickers or split it before saving.");
   const invoice_total = input.invoiceTotal?.trim() ? moneyInput(input.invoiceTotal) : undefined;
   if (invoice_total !== undefined && invoice_total <= 0) throw new Error("Check supplier invoice total");
   return db.transaction("rw", [db.products, db.purchases, db.parties, db.movements, db.stock, db.outbox, db.settings, db.config, db.locations, db.stores], async () => {
     const supplier = await db.parties.get(input.supplierId);
     if (!supplier || supplier.deleted || supplier.kind !== "supplier") throw new Error("Choose a supplier account");
     if (!input.billNo.trim()) throw new Error("Enter supplier bill number");
-    if (await db.purchases.filter(p => !p.deleted && p.status === "final" && p.supplier_id === supplier.id && p.supplier_bill.trim().toUpperCase() === input.billNo.trim().toUpperCase()).count()) throw new Error("This supplier bill is already saved");
+    if (await db.purchases.filter(p => !p.deleted && inStore(p) && p.status === "final" && p.supplier_id === supplier.id && p.supplier_bill.trim().toUpperCase() === input.billNo.trim().toUpperCase()).count()) throw new Error("This supplier bill is already saved");
     const purchase = { ...newPurchase(input.by, input.rack), supplier_id: supplier.id, supplier_name: supplier.name, supplier_bill: input.billNo.trim(), photo_id: input.photoId, note: input.note, ...(invoice_total !== undefined ? { invoice_total } : {}) };
     const rule = await getRule();
     const seen = new Map<string, (typeof checked)[number]>();
@@ -284,7 +286,7 @@ export async function savePhotoPurchase(rows: PhotoRow[], input: { by: string; r
       // packet keeps the supplier's exact unit total; label_pack retains its sticker size.
       const partial = row.qty % row.pack !== 0;
       purchase.items.push({ ...lineOf(saved, !old), id: uid(), qty: row.qty, pkts: partial ? 0 : Math.floor(row.qty / row.pack), pack: partial ? 1 : row.pack,
-        entry_code: row.entry_code, label_pack: row.pack, ...(row.sr?.trim() ? { bill_sr: row.sr.trim() } : {}), ...(row.print_qty !== undefined ? { print_qty: row.print_qty } : {}), cost: row.cost });
+        entry_code: row.entry_code, label_pack: row.pack, ...(multiplier > 1 ? { label_multiplier: multiplier } : {}), ...(row.sr?.trim() ? { bill_sr: row.sr.trim() } : {}), ...(row.print_qty !== undefined ? { print_qty: row.print_qty } : {}), cost: row.cost });
     }
     const saved = await finalizePurchase(purchase);
     await setSetting("purchase_photo_draft", null);

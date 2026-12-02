@@ -87,6 +87,11 @@ export const isChallan = (b: Pick<Bill, "bill_type">) => b.bill_type === "challa
 export const isReturn = (b: Pick<Bill, "bill_type">) => b.bill_type === "return";
 /* the sales that count as money owed / sold: saved invoices and estimates (not challans, not merged-away sources) */
 export const isSaleFinal = (b: Bill) => isSale(b) && b.status === "final" && !b.deleted;
+/** Commercial discount notes never reduce GST or put merchandise back in stock. */
+export const isDiscountCredit = (b: Bill) => b.bill_type === "return" && b.items?.[0]?.type === "DISCOUNT";
+export const outstandingDiscountCredit = (bills: Bill[]) => bills.reduce((sum, b) =>
+  sum + (isDiscountCredit(b) && b.status === "final" && !b.deleted ? Math.max(0, b.net - b.paid) : 0), 0);
+
 export const docName = (b: Pick<Bill, "bill_type">) =>
   b.bill_type === "gst" ? "Tax invoice" : b.bill_type === "challan" ? "Delivery challan" : b.bill_type === "return" ? "Credit note" : "Estimate";
 export const docShort = (b: Pick<Bill, "bill_type">) =>
@@ -364,6 +369,33 @@ export async function bumpStock(product_id: string, loc: string, delta: number) 
   await db.stock.put({ key: k, product_id, loc_id: loc, qty: (c?.qty || 0) + delta });
 }
 
+export const canCreditDiscount = (b: Bill) => !b.deleted && b.status === "final" && b.bill_type === "gst" && b.price_level === "retail";
+
+export async function saveRetailDiscount(id: string, amount: number, reason: string, shop: Shop, by: string, refundMode?: "cash" | "upi" | "bank" | "card") {
+  requirePerm("billing.returns", "issuing a discount credit note");
+  if (!Number.isSafeInteger(amount) || amount <= 0 || !reason.trim()) throw new Error("Enter a positive discount and a reason");
+  return db.transaction("rw", [db.bills, db.stores, db.settings, db.config, db.outbox], async () => {
+    const source = await db.bills.get(id);
+    if (!source || !inStore(source) || !canCreditDiscount(source)) throw new Error("Open a saved retail tax invoice in this company");
+    if (!source.party_id && !refundMode) throw new Error("Record a refund for a walk-in sale");
+    const credits = await db.bills.where("return_of").equals(source.id).filter(b => !b.deleted && b.status === "final" && inStore(b)).toArray();
+    if (amount > source.net - credits.reduce((sum, b) => sum + b.net, 0)) throw new Error("The discount exceeds the invoice amount left to credit");
+    if (refundMode && amount > source.payments.filter(p => p.mode !== "credit").reduce((sum, p) => sum + p.amount, 0) - credits.reduce((sum, b) => sum + b.paid, 0)) throw new Error("The refund exceeds the amount received on this invoice");
+    const note = newBill(by, shop, "return");
+    await assertUnlocked(note.at);
+    return put("bills", {
+      ...note, ...await nextNo("return", "gst"), status: "final" as const,
+      party_id: source.party_id, party_name: source.party_name, party_phone: source.party_phone,
+      party_gstin: source.party_gstin, party_state: source.party_state, party_address: source.party_address,
+      return_of: source.id, return_of_no: source.no, src_type: "gst" as const,
+      remarks: "Post-sale discount: " + reason.trim(), gst_rate: 0,
+      items: [{ id: uid(), code: "", item: "Post-sale discount", type: "DISCOUNT", style: "", color: "", box_no: 1, pack: 1, pkts: 0, qty: 1, rate: amount, disc: "", amount, stock_done: 1 }],
+      gross: amount, net: amount, paid: refundMode ? amount : 0,
+      payments: refundMode ? [{ mode: refundMode, amount, ref: "Discount refund", at: note.at }] : [],
+    } satisfies Bill);
+  });
+}
+
 /* Cancel: the bill stays on record (marked void with a reason); pieces go back to the racks they came from.
    A credit note being cancelled takes its returned pieces off the racks again.
    A merged invoice being cancelled gives its source bills / challans back (they hold their own stock). */
@@ -373,6 +405,7 @@ export async function voidBill(b: Bill, reason: string, by: string) {
   if ([b.compliance?.irn, b.compliance?.ewb].some(r => r && !r.cancelled_at)) throw new Error("Cancel government registration before voiding this bill");
   await assertUnlocked(b.at);
   await db.transaction("rw", [db.bills, db.movements, db.outbox, db.stock, db.products], async () => {
+    if (await db.bills.where("return_of").equals(b.id).filter(c => !c.deleted && c.status === "final" && isDiscountCredit(c)).count()) throw new Error("Cancel the linked discount credit note before cancelling this invoice");
     const stamp = `${reason} — by ${by} on ${new Date().toLocaleString("en-IN")}`;
     if (b.bill_type === "return") {
       await put("bills", { ...b, status: "void", void_reason: stamp });
@@ -424,7 +457,7 @@ export function newParty(name = "", phone = ""): Party {
 }
 /* What the customer owes on bills: unpaid sales minus credit notes not refunded in cash (opening balance and receipts are in ledger.ts) */
 export async function partyDue(party_id: string) {
-  const bs = await db.bills.where("party_id").equals(party_id).filter(b => b.status === "final" && !b.deleted && (isOpen() || !isEstimate(b))).toArray();
+  const bs = await db.bills.where("party_id").equals(party_id).filter(b => inStore(b) && b.status === "final" && !b.deleted && (isOpen() || !isEstimate(b))).toArray();
   return bs.reduce((a, b) => a + (isSale(b) ? due(b) : isReturn(b) ? -(b.net - b.paid) : 0), 0);
 }
 

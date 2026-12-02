@@ -18,10 +18,11 @@ import { applyPhotoQuantities, copyLineBelow, readCount, repeatPhotoCount, stick
 import { purchaseLabelJobs } from "../lib/purchase-labels";
 import { DEFAULT_CFG, LabelView, validateLabelPrint, loadLabelCfg, readLabelCfg, useLabelPrint, tscCommands, expandJobs, type LabelCfg, type Job } from "../pages/Labels";
 import { directPrintSupported } from "../lib/tsc";
-import { currentStore } from "../lib/scope";
+import { currentStore, inStore, MAIN_STORE } from "../lib/scope";
 import { toast, useApp } from "../lib/app";
 import { can } from "../lib/roles";
 import { PhotoButton } from "./common";
+import { unassignedRack } from "../lib/stock-adjustment";
 import { RackPicker } from "./RackPicker";
 import { StickerQuickBar } from "./StickerQuickBar";
 import { OldCodesCard } from "./OldCodesCard";
@@ -76,17 +77,12 @@ export function askBillCamera() { (window as any).__rjBillCamera = true; window.
    filled in by itself at Approve, and the shop's own name is never taken as the supplier. */
 export const OWN_SHOP = /R[UA]+N?G+U?N+A/i;
 export const NO_SUPPLIER = "SUPPLIER NOT NAMED";
-const RACK_KEY = "purchase_rack";
+const rackKey = () => currentStore() === MAIN_STORE ? "purchase_rack" : "purchase_rack:" + currentStore();
 async function receivingRack(chosen: string): Promise<string> {
-  const usable = async (id?: string) => { const l = id ? await db.locations.get(id) : undefined; return l && !l.deleted && l.kind !== "bucket" ? l.id : ""; };
-  const picked = await usable(chosen) || await usable(await getSetting<string>(RACK_KEY, ""));
+  const usable = async (id?: string) => { const l = id ? await db.locations.get(id) : undefined; return l && !l.deleted && inStore(l) && l.kind !== "bucket" ? l.id : ""; };
+  const picked = await usable(chosen) || await usable(await getSetting<string>(rackKey(), ""));
   if (picked) return picked;
-  const store = currentStore();
-  const first = await db.locations.filter(l => !l.deleted && l.kind === "rack" && (l.store_id || store) === store).first();
-  if (first) return first.id;
-  const recv = { id: uid(), code: "G-RECEIVING", floor: "G", rack: "IN", box: "", name: "Receiving (new stock)", kind: "rack" as const, updated_at: now() };
-  await put("locations", recv as any);
-  return recv.id;
+  return unassignedRack();
 }
 
 /** Blank articles and blank selling rates filled the way the bill reader does (shop pricing). */
@@ -581,7 +577,7 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
         else { const sup = { ...newParty(want), kind: "supplier" as const }; await put("parties", sup); supplierId = sup.id; }
       }
       const rackId = await receivingRack(d.rack);
-      await setSetting(RACK_KEY, rackId);
+      await setSetting(rackKey(), rackId);
       // date AND time, so two un-numbered bills on one day never look like the same bill
       const billNoIn = d.billNo.trim() || `EST ${new Date().toLocaleString("en-GB", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }).replace(",", "")}`;
       const all = continueSr(fillGaps(d.rows, rule0));
@@ -610,12 +606,12 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
       const checked = validatePhotoRows(rows), products = draftLabelProducts(rows, by, rule, rows.length);
       const preflight = checked.flatMap((r, i) => {
         const copies = r.print_qty ?? Math.ceil(r.qty / r.pack);
-        return copies ? [{ p: products[i], qtyOnLabel: r.pack, copies, line: r.sr?.trim() || i + 1 }] : [];
+        return copies ? [{ p: products[i], qtyOnLabel: r.pack, copies: copies * times, line: r.sr?.trim() || i + 1 }] : [];
       });
       if (preflight.length) validateLabelPrint(current, preflight);
       // the same supplier bill was saved before: don't save it twice, print its labels again
       const billNo = D.billNo.trim().toUpperCase();
-      const pages = await db.purchases.filter(x => !x.deleted && x.status === "final" && x.supplier_id === D.supplier && (x.supplier_bill.trim().toUpperCase() === billNo || x.supplier_bill.trim().toUpperCase().startsWith(billNo + " P"))).toArray();
+      const pages = await db.purchases.filter(x => !x.deleted && inStore(x) && x.status === "final" && x.supplier_id === D.supplier && (x.supplier_bill.trim().toUpperCase() === billNo || x.supplier_bill.trim().toUpperCase().startsWith(billNo + " P"))).toArray();
       /* Owner, 25 Oct: "it goes to print by itself". Lines of this bill already saved (on any page) are never
          saved or printed again: only the new lines become the next page. When every line is already saved, nothing
          prints by itself — he chooses to print that bill's stickers again, or to clear the screen. */
@@ -640,7 +636,7 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
       // than adding the stock and the supplier's amount a second time
       const sig = lineSignature(checked.map(r => ({ style: r.style, color: r.color, qty: r.qty, cost: r.cost })));
       const since = new Date(Date.now() - 30 * 86400000).toISOString();
-      const twin = pages.length ? undefined : await db.purchases.filter(x => !x.deleted && x.status === "final" && (x.store_id || currentStore()) === currentStore() && x.at >= since
+      const twin = pages.length ? undefined : await db.purchases.filter(x => !x.deleted && x.status === "final" && inStore(x) && x.at >= since
         && x.items.length === checked.length && lineSignature(x.items.map(l => ({ style: l.style, color: l.color, qty: l.qty, cost: l.cost }))) === sig).last();
       if (twin && confirm(`This looks like ${twin.no}, saved ${new Date(twin.at).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}${twin.supplier_name ? " · " + twin.supplier_name : ""} · bill ${twin.supplier_bill}: the same ${checked.length} line${checked.length === 1 ? "" : "s"} and pieces.\n\nOK — print its stickers again (stock is NOT added again).\nCancel — it is a different bill: save it as a new purchase.`)) {
         const queue = await jobsFor(twin);
@@ -650,8 +646,9 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
         toast(`${twin.no} · ${how === "browser" ? "opening its labels to print" : "printing its labels again"} · stock not added again`);
         return;
       }
-      const p = await savePhotoPurchase(saveRows, { by, rack: D.rack, supplierId: D.supplier, billNo: D.billNo, photoId: d.photoId, invoiceTotal: d.total, note: [cst.mult !== 1 || pct || cst.extra ? `Bill costing: printed rate${cst.mult !== 1 ? ` × ${cst.mult}` : ""}${pct ? ` − ${pct}% less` : ""}${cst.extra ? ` + ₹${cst.extra} packing/freight spread over the lines` : ""}` : "", d.warnings, d.total ? "Supplier invoice total (as printed): " + d.total : ""].filter(Boolean).join("\n") });
+      const p = await savePhotoPurchase(saveRows, { by, rack: D.rack, supplierId: D.supplier, billNo: D.billNo, photoId: d.photoId, invoiceTotal: d.total, labelMultiplier: times, note: [cst.mult !== 1 || pct || cst.extra ? `Bill costing: printed rate${cst.mult !== 1 ? ` × ${cst.mult}` : ""}${pct ? ` − ${pct}% less` : ""}${cst.extra ? ` + ₹${cst.extra} packing/freight spread over the lines` : ""}` : "", d.warnings, d.total ? "Supplier invoice total (as printed): " + d.total : ""].filter(Boolean).join("\n") });
       savedPurchase = p;
+      setTimes(1);
       setSaved(p); setBulkQty(""); setBulkRef(""); setQuantityNote("");
       await setSetting(LAST, { id: p.id });
       // Financial saving succeeded. Any subsequent print failure is recovered
@@ -927,7 +924,7 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
         <StickerQuickBar cfg={cfg} onChange={setCfg} />
         {cfg.format !== "rungnna" && <OldCodesCard names={d.rows.map(r => r.item)} open={false} />}
         {!!preview.length && <>
-          <div className="row"><b>{labelCount} labels</b><span className="xs mut">{cfg.w}×{cfg.h}mm · {cfg.output === "tspl" && directPrintSupported() ? "straight to the TSC printer" : "browser print sheet"}</span></div>
+          <div className="row"><b>{labelCount * times} labels</b><span className="xs mut">{cfg.w}×{cfg.h}mm · {cfg.output === "tspl" && directPrintSupported() ? "straight to the TSC printer" : "browser print sheet"}</span></div>
           <div className="label-preview">{preview.map((p, i) => <LabelView key={i} cfg={cfg} p={p} qtyOnLabel={p.pack || 1} line={d.rows[i]?.sr?.trim() || i + 1} />)}
             {d.rows.length > preview.length && <span className="xs mut">+{d.rows.length - preview.length} more designs</span>}</div>
         </>}
@@ -947,7 +944,16 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
         <label className="f">Supplier bill no.<input className={"in" + (d.autoBillNo ? " auto-filled" : "")} value={d.billNo}
           title={d.autoBillNo ? "The bill printed no number, so its date and total stand in for one. That still stops the same bill being saved twice." : undefined}
           onChange={e => set({ billNo: e.target.value, autoBillNo: false })} /></label>
-        <RackPicker value={d.rack} onChange={rack => set({ rack })} /></div>
+        <div className="stack"><RackPicker value={d.rack} onChange={rack => set({ rack })} />
+          {!d.rack && <span className="xs mut">Uses the last receiving rack for this company, or Unassigned stock if no rack has been used.</span>}
+          <button className="btn sm" type="button" onClick={async () => { const rack = await unassignedRack(); set({ rack }); }}>Assign rack later</button>
+        </div></div>
+      <label className="row sm">Sticker multiplier
+        <select className="in" value={times} onChange={e => setTimes(Number(e.target.value))}>
+          <option value={1}>×1</option><option value={2}>×2</option><option value={3}>×3</option>
+        </select>
+        <span>{labelCount * times} stickers · stock uses the bill’s piece quantities</span>
+      </label>
 
       <label className="row sm" style={{ gap: 6 }}><input type="checkbox" checked={more} onChange={e => setMore(e.target.checked)} /> More details: collection / style and material</label>
       <QuickLineBox ref={quickRef} prevItem={[...d.rows].reverse().find(r => r.item.trim())?.item || ""} prevPack={Number([...d.rows].reverse().find(r => r.item.trim())?.packSource === "manual" ? [...d.rows].reverse().find(r => r.item.trim())?.pack : 1) || 1} expectCode={d.rows.filter(r => r.style.trim() && !r.autoStyle).length >= 2}

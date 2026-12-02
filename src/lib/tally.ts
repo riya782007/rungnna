@@ -1,5 +1,6 @@
 import { db, type Bill, type Receipt, type Voucher, type Purchase, type Party } from "./db";
 import { inStore } from "./stores";
+import { isDiscountCredit } from "./billing";
 import { localDay } from "./ledger";
 
 /* Tally Prime file (owner's list R-153): one XML file for a date range — party ledgers, GST sales
@@ -28,16 +29,19 @@ export function tallyXml(data: { bills: Bill[]; receipts: Receipt[]; vouchers: V
   let count = 0, skipped = 0;
   for (const b of data.bills) {
     const src = b.bill_type === "return" ? b.src_type : b.bill_type;
-    if (b.deleted || b.status === "void" || b.status === "hold" || src !== "gst") { if (b.bill_type === "estimate" || src === "estimate") skipped++; continue; }
+    if (b.deleted || b.status !== "final" || src !== "gst") { if (b.bill_type === "estimate" || src === "estimate") skipped++; continue; }
     if (b.bill_type !== "gst" && b.bill_type !== "return") continue;
     const party = b.party_name?.trim() || "Cash Sales"; used.set(party, "debtor");
     const tax = (b.cgst || 0) + (b.sgst || 0) + (b.igst || 0);
     const s = b.bill_type === "return" ? -1 : 1;   // a credit note is the sale turned round
-    msgs.push(voucher(b.bill_type === "return" ? "Credit Note" : "Sales", b.at, b.no, party, `${b.bill_type === "return" ? "Return of " + (b.return_of_no || "") : "Invoice"} · ${b.total_qty || 0} pcs${b.party_gstin ? " · GSTIN " + b.party_gstin : ""}`,
+    msgs.push(voucher(b.bill_type === "return" ? "Credit Note" : "Sales", b.at, b.no, party, `${b.bill_type === "return" ? (isDiscountCredit(b) ? "Discount on " : "Return of ") + (b.return_of_no || "") : "Invoice"} · ${b.total_qty || 0} pcs${b.party_gstin ? " · GSTIN " + b.party_gstin : ""}`,
       [[party, -s * b.net], [n.sales, s * (b.net - tax)], [n.cgst, s * (b.cgst || 0)], [n.sgst, s * (b.sgst || 0)], [n.igst, s * (b.igst || 0)]]));
     count++;
     if (b.bill_type === "gst") b.payments?.filter(p => p.mode !== "credit" && p.amount > 0).forEach((p, i) => {
       msgs.push(voucher("Receipt", b.at, `${b.no}-P${i + 1}`, party, `Paid at billing (${p.mode}) against ${b.no}`, [[pay(p.mode), -p.amount], [party, p.amount]])); count++;
+    });
+    if (b.bill_type === "return") b.payments?.filter(p => p.mode !== "credit" && p.amount > 0).forEach((p, i) => {
+      msgs.push(voucher("Payment", b.at, `${b.no}-R${i + 1}`, party, `Refund (${p.mode}) against ${b.no}`, [[party, -p.amount], [pay(p.mode), p.amount]])); count++;
     });
   }
   for (const r of data.receipts) {

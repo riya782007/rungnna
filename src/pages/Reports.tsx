@@ -1,4 +1,5 @@
 import { createPortal } from "react-dom";
+import { usePrivate } from "../lib/privacy";
 import { usePrintJob } from "../lib/printing";
 import { TallyButton } from "../components/TallyExport";
 import { StaffPoints } from "../components/StaffPoints";
@@ -28,6 +29,7 @@ const shown = (rows: ReportRow[], divisor: number, excel = false): ReportRow[] =
 
 const tabs = [
   ["byDay", "Sales by day"],
+  ["salesRegister", "Sales register"],
   ["byMonth", "Sales by month"],
   ["byHour", "Sales by hour"],
   ["byItem", "Item-wise"],
@@ -53,22 +55,32 @@ export default function Reports() {
   const [from, setFrom] = useState(start);
   const [to, setTo] = useState(today);
   const [tab, setTab] = useState<(typeof tabs)[number][0]>("byDay");
-  const [data, setData] = useState<any>(null);
+  const [data, setData] = useState<Awaited<ReturnType<typeof reportData>> | null>(null);
+  const estimatesOpen = usePrivate();
+  const [dataOpen, setDataOpen] = useState(estimatesOpen);
   const [busy, setBusy] = useState(false);
   const savedDivisor = useLiveQuery(async () => Number((await db.settings.get("report_divisor"))?.value) || 1, [], 1);
   const [factor, setFactor] = useState("");
   const divisor = (() => { const n = Number(factor || savedDivisor); return Number.isFinite(n) && n > 0 ? n : 1; })();
-  useEffect(() => { setBusy(true); reportData({ from, to, store: branch }).then(setData).catch(e => toast(e.message || "Report failed", true)).finally(() => setBusy(false)); }, [from, to, branch]);
-  if (!can(me, "reports")) return <div className="card empty"><b>Owner only</b>Reports include cost, supplier and profit data.</div>;
-  const rows: ReportRow[] = data?.[tab] || [];
+  useEffect(() => {
+    let current = true;
+    setBusy(true);
+    reportData({ from, to, store: branch }).then(result => {
+      if (current) { setData(result); setDataOpen(estimatesOpen); }
+    }).catch(e => { if (current) toast(e.message || "Report failed", true); })
+      .finally(() => { if (current) setBusy(false); });
+    return () => { current = false; };
+  }, [from, to, branch, estimatesOpen]);
+  const rows: ReportRow[] = !busy && dataOpen === estimatesOpen ? data?.[tab] || [] : [];
   const total = useMemo(() => rows.reduce((a, r) => a + (Number(r.sales) || Number(r.amount) || Number(r.cost_value) || 0), 0), [rows]);
   const view = useMemo(() => shown(rows, divisor), [rows, divisor]);
   /* Owner, 15 Nov: "the per-day sale can't be printed — there is Tally, Excel, download, share, but no print". */
   const [printing, setPrinting] = useState(false);
   usePrintJob(printing, () => setPrinting(false));
+  if (!can(me, "reports")) return <div className="card empty"><b>Owner only</b>Reports include cost, supplier and profit data.</div>;
   return <div>
     <Head title="Reports" sub={`${from} to ${to}${busy ? " · loading" : ""}`}>
-      <button className="btn p" onClick={() => exportExcel(`${tab}-${from}-to-${to}`, shown(rows, divisor, true))}><Icon n="download" size={18} />Excel</button>
+      <button className="btn p" disabled={busy || !rows.length} onClick={() => exportExcel(`${tab}-${from}-to-${to}`, shown(rows, divisor, true))}><Icon n="download" size={18} />Excel</button>
       <TallyButton from={from} to={to} store={branch} />
       <button className="btn" onClick={() => setPrinting(true)}>Print</button>
       <button className="btn g" onClick={async () => {

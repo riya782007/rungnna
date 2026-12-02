@@ -16,11 +16,11 @@ const TABLES = ["stores", "config", "staff", "locations", "parties", "products",
 const PHOTO_TABLES = ["products", "movements", "bills", "parties", "purchases"];
 type T = (typeof TABLES)[number];
 
-export type SyncState = { status: "local" | "idle" | "syncing" | "error" | "offline"; pending: number; last?: string; error?: string; user?: string; cloudEnabled?: boolean };
+export type SyncState = { status: "local" | "idle" | "syncing" | "error" | "offline"; pending: number; last?: string; error?: string; user?: string; cloudEnabled?: boolean; visitorSync?: boolean };
 let state: SyncState = { status: "local", pending: 0 };
 const subs = new Set<(s: SyncState) => void>();
 const emit = (p: Partial<SyncState>) => { state = { ...state, ...p }; subs.forEach(f => f(state)); };
-export const onSync = (f: (s: SyncState) => void) => { subs.add(f); f(state); return () => subs.delete(f); };
+export const onSync = (f: (s: SyncState) => void) => { subs.add(f); f(state); return () => { subs.delete(f); }; };
 
 let client: SupabaseClient | null = null;
 
@@ -169,7 +169,21 @@ export async function createShopLogin(email: string, password: string): Promise<
   return "ready";
 }
 
-async function pendingCount() { const n = await db.outbox.count(); emit({ pending: n }); return n; }
+const visitorRow = (row: { table: string; row_id: string }) => row.table === "config" && row.row_id.startsWith("visit:");
+async function pendingCount() {
+  const n = state.visitorSync ? await db.outbox.count() : await db.outbox.filter(row => !visitorRow(row)).count();
+  emit({ pending: n });
+  return n;
+}
+
+async function visitorSyncReady(c: SupabaseClient) {
+  try {
+    const { data, error } = await c.rpc("rj_visitor_sync_ready");
+    return !error && data === true;
+  } catch {
+    return false;
+  }
+}
 
 /* ---------- push ---------- */
 /* Product / bill / party photos go to Cloudflare R2 through our own /api/media
@@ -252,11 +266,13 @@ export const strip = (t: T, r0: any) => {
   return out;
 };
 
-async function push(c: SupabaseClient) {
+async function push(c: SupabaseClient, visitorSync: boolean) {
   const skip = new Set<number>(); // rows the cloud refused this round: kept in the outbox, retried next sync
   for (;;) {
     await assertCloudSyncEnabled();
-    const batch = (await db.outbox.orderBy("seq").limit(200 + skip.size).toArray()).filter(b => !skip.has(b.seq!)).slice(0, 200);
+    const batch = await db.outbox.orderBy("seq")
+      .filter(row => !skip.has(row.seq!) && (visitorSync || !visitorRow(row)))
+      .limit(200).toArray();
     if (!batch.length) break;
     const done: number[] = [];
     for (const t of TABLES) {
@@ -323,11 +339,12 @@ export async function adoptCloudProduct(c: SupabaseClient, localId: string, code
 }
 
 /* ---------- pull ---------- */
-async function pull(c: SupabaseClient, tables: readonly T[] = TABLES) {
+async function pull(c: SupabaseClient, tables: readonly T[] = TABLES, visitorSync = false) {
   let movedStock = false;
   try {
     for (const t of tables) {
-      const cursor = await getSetting<string>("cursor_" + t, "1970-01-01T00:00:00Z");
+      const cursorKey = t === "config" && visitorSync ? "cursor_config_with_visits" : "cursor_" + t;
+      const cursor = await getSetting<string>(cursorKey, "1970-01-01T00:00:00Z");
       // Replay one fixed overlap window per run; pages then move strictly forward within it.
       const since = new Date(new Date(cursor).getTime() - 5000).toISOString();
       let after: { updated_at: string; id: string } | undefined;
@@ -335,6 +352,7 @@ async function pull(c: SupabaseClient, tables: readonly T[] = TABLES) {
       for (;;) {
         await assertCloudSyncEnabled();
         let query = c.from(t).select("*").gt("updated_at", since);
+        if (t === "config" && !visitorSync) query = query.not("id", "like", "visit:%");
         if (after) {
           // PostgREST quoted literals also support text config IDs containing commas/quotes/backslashes.
           const time = JSON.stringify(after.updated_at), id = JSON.stringify(after.id);
@@ -362,7 +380,7 @@ async function pull(c: SupabaseClient, tables: readonly T[] = TABLES) {
         if (data.length < 1000) break;
       }
       // Commit the high-water mark only after draining the table; failed runs can replay safely.
-      if (newest !== cursor) await setSetting("cursor_" + t, newest);
+      if (newest !== cursor) await setSetting(cursorKey, newest);
     }
   } finally {
     // Applied movement pages must update stock even if a later page fails or the owner pauses sync.
@@ -404,7 +422,10 @@ export type CloudEntry = { store: string; master: boolean };
 const COMPANY_TABLES: T[] = ["stores", "config", "staff", "locations", "movements", "bills", "receipts", "purchases", "purchase_returns", "vouchers", "store_transfers", "bank_lines", "import_batches"];
 let pendingCode = "";
 let refetch = false;   // the company changed while a sync may have been running: start its tables again before the next run
-async function restartCompanyTables() { for (const t of COMPANY_TABLES) await setSetting("cursor_" + t, "1970-01-01T00:00:00Z"); }
+async function restartCompanyTables() {
+  for (const t of COMPANY_TABLES) await setSetting("cursor_" + t, "1970-01-01T00:00:00Z");
+  await setSetting("cursor_config_with_visits", "1970-01-01T00:00:00Z");
+}
 /** null: the cloud says the code is wrong. undefined: the cloud could not be asked (offline, no cloud, not set up yet). */
 export const ENTRY_CODE_NEEDED = "This computer needs the shop's entry code once more before it can sync. Press “Type entry code” below.";
 /** Asks for the shop's entry code and lets the cloud check it, so an unnamed shop device may sync. */
@@ -471,8 +492,10 @@ async function runSync() {
     await assertCloudSyncEnabled();
     await uploadPhotos(c);
     await uploadVoice(c).catch(() => { /* voice bucket missing must never block stock sync */ });
-    await push(c);
-    await pull(c);
+    const visitorSync = await visitorSyncReady(c);
+    emit({ visitorSync });
+    await push(c, visitorSync);
+    await pull(c, TABLES, visitorSync);
     emit({ status: "idle", last: now() });
   } catch (e: any) {
     const enabled = await cloudSyncEnabled();

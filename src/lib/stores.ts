@@ -31,15 +31,18 @@ export async function assertLocation(id: string, store = currentStore()) {
   return l;
 }
 export async function dispatchTransfer(to_store: string, items: StoreTransfer["items"], by: string) {
-  const dest = await db.stores.get(to_store);
-  if (!dest?.active || dest.deleted || to_store === currentStore() || !items.length) throw new Error("Choose another store and at least one item");
-  return db.transaction("rw", [db.store_transfers, db.movements, db.stock, db.products, db.locations, db.settings, db.outbox], async () => {
+  requirePerm("stores.transfer", "dispatching a transfer");
+  const from = currentStore();
+  if (!to_store || to_store === from || !items.length) throw new Error("Choose another store and at least one item");
+  return db.transaction("rw", [db.stores, db.store_transfers, db.movements, db.stock, db.products, db.locations, db.settings, db.outbox], async () => {
+    const dest = await db.stores.get(to_store);
+    if (!dest?.active || dest.deleted) throw new Error("Choose an active destination company");
     const n = (await getSetting("transfer_seq", 0)) + 1;
     await setSetting("transfer_seq", n);
-    const t: StoreTransfer = { id: uid(), no: `TR/${deviceId()}/${n}`, from_store: currentStore(), to_store, status: "in_transit", items, at: now(), updated_at: now(), by_staff: by, device: deviceId() };
+    const t: StoreTransfer = { id: uid(), no: `TR/${deviceId()}/${n}`, from_store: from, to_store, status: "in_transit", items, at: now(), updated_at: now(), by_staff: by, device: deviceId() };
     const seenTags = new Set<string>();
     for (const item of items) {
-      await assertLocation(item.from_loc);
+      await assertLocation(item.from_loc, from);
       if (!Number.isInteger(item.qty) || item.qty <= 0) throw new Error("Quantity must be positive whole pieces");
       const p = await db.products.get(item.product_id);
       if (!p || p.deleted) throw new Error("Item no longer exists");

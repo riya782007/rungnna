@@ -11,14 +11,16 @@ import { db, getSetting, setSetting, recordMovement, type Product } from "../lib
 import { ownPayload, parseLabel } from "../lib/parse";
 import { blankProduct, saveProduct, findByScan, fromParsed, fillFromItemCode, distinct, DEFAULT_ITEMS, DEFAULT_TYPES, label, itemCodeFor, labelCodeProblem, itemMap, rememberPrintedQrs } from "../lib/products";
 import { VERIFIED_ITEM_CODES, verifiedCodeFor } from "../lib/verified-labels";
-import { Head, DeadToggle, MoneyInput, PhotoButton } from "../components/common";
+import { Head, DeadToggle, MoneyInput, ImageAssist } from "../components/common";
+import { unassignedRack } from "../lib/stock-adjustment";
+import { StickerQuickBar } from "../components/StickerQuickBar";
 import { RackPicker } from "../components/RackPicker";
 import { SupplierNo } from "../components/SupplierNo";
 import { WedgeInput } from "../components/Scanner";
 import { useApp, toast, go as navigate } from "../lib/app";
 import { entryReference, checkedEntryReference } from "../lib/entry-reference";
 import { can } from "../lib/roles";
-import { inStore } from "../lib/scope";
+import { currentStore, inStore } from "../lib/scope";
 import { purchaseLabelJobs, productForLabel } from "../lib/purchase-labels";
 import { toPaise } from "../lib/format";
 import { getRule, priceFromCost, evenRate, type PricingRule } from "../lib/pricing";
@@ -188,10 +190,13 @@ export default function Labels({ args }: { args: string[] }) {
   useEffect(() => { void itemMap(); }, []);   // load the shop's own item names for the label check
   const [queueSelection, setQueueSelection] = useState<Set<string>>(new Set());
   const [form, setForm] = useState<Product>(() => blankProduct(""));
-  const styleInput = useRef<HTMLInputElement>(null);
+  const itemInput = useRef<HTMLInputElement>(null);
   const [photoBusy, setPhotoBusy] = useState(false);
   const [lastJob, setLastJob] = useState<Job | null>(null);
   const [qty, setQty] = useState("1");
+  const [photoPrompt, setPhotoPrompt] = useState(false);
+  const [multiplier, setMultiplier] = useState(1);
+  const [packets, setPackets] = useState("1");
   const [copies, setCopies] = useState("1");
   /* Owner, 25 Oct (voice): "on the bill screen the line number fills itself, but when I make the missing stickers by
      hand here it starts 1, 2, 3 — the line and the bill's serial don't match". He types the bill's Sr. once; it
@@ -208,7 +213,19 @@ export default function Labels({ args }: { args: string[] }) {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [addStock, setAddStock] = useState(false);
   const [loc, setLoc] = useState("");
+  const [placeLater, setPlaceLater] = useState(false);
+  const rackKey = "label_intake_rack:" + currentStore();
+  useEffect(() => {
+    let active = true;
+    void getSetting(rackKey, "").then(id => { if (active) setLoc(id); });
+    return () => { active = false; };
+  }, [rackKey]);
   const printer = useLabelPrint(cfg, setCfg);
+  const returnToItem = () => { itemInput.current?.focus({ preventScroll: true }); itemInput.current?.select(); };
+  const focusAfterPrint = useRef(false);
+  useEffect(() => {
+    if (!printer.busy && focusAfterPrint.current) { focusAfterPrint.current = false; returnToItem(); }
+  }, [printer.busy]);
   const showStart = (result: PrintStartResult) => { setPrintError(!result.started && !result.cancelled ? result.message : ""); return result; };
   const [aligning, setAligning] = useState(false);
   usePrintJob(aligning, () => setAligning(false), "align", m => toast(m, true));
@@ -257,17 +274,24 @@ export default function Labels({ args }: { args: string[] }) {
   const upd = (patch: Partial<LabelCfg>) => { const c = { ...cfg, ...patch }; setCfg(c); setSetting("label_cfg", c); };
   const set = (k: keyof Product, v: any) => setForm(f => ({ ...f, [k]: v }));
 
-  const addJob = async (print = false) => {
+  const addJob = async (print = false, skipPhoto = false) => {
     if (queueLock.current || photoBusy) return;
     // a press always answers (owner, 29 Oct: "the print button doesn't work") — never a silent nothing
     if (printer.busy) { toast("The last stickers are still going to the printer — press again in a moment", true); return; }
     let ref = "";
     try { ref = checkedEntryReference(refCode); } catch (e: any) { toast(e.message, true); return; }
     if (!form.item && !form.style) { toast("Fill ITEM or STYLE first", true); return; }
-    if (addStock && !loc) return toast("Choose the rack the new stock goes to", true);
-    const n = Number(copies), packet = Number(qty);
+    if (addStock && !can(me, "stock.in")) return toast("Your role cannot receive stock", true);
+    if (addStock && !loc && !placeLater) return toast("Choose the rack the new stock goes to", true);
+    const n = Number(copies) * multiplier, packet = Number(qty), received = Number(packets);
     if (!Number.isSafeInteger(n) || n < 1 || n > 5000 || !Number.isSafeInteger(packet) || packet < 1 || packet > 1000000) return toast("Check packet quantity and print quantity (1–5000)", true);
     if (!print && jobs.reduce((sum, j) => sum + j.copies, 0) + n > 5000) return toast("Print this queue before adding more than 5000 labels", true);
+    if (addStock && (!Number.isSafeInteger(received) || received < 1 || received > 5000)) return toast("Enter 1–5000 physical packets received", true);
+    if (print && !skipPhoto && !(form.photo_id || form.photo_url)) {
+      setPhotoPrompt(true);
+      document.getElementById("label-photo")?.querySelector("button")?.focus();
+      return;
+    }
     queueLock.current = true; setQueueBusy(true);
     try {
     const legacyCode = form.item_code || await itemCodeFor(form.item);
@@ -286,8 +310,9 @@ export default function Labels({ args }: { args: string[] }) {
     const saved = await saveProduct({ ...p, rate: evenRate(p.rate) });   // same even rate as the label it prints
     if (!saved.item.trim()) throw new Error("Enter the product name before printing labels");
     if (addStock) {
-      if (!loc) { toast("Choose the rack the new stock goes to", true); return; }
-      await recordMovement({ product_id: saved.id, kind: "intake", qty: n * Math.max(1, parseInt(qty) || 1), from_loc: null, to_loc: loc, person_type: "employee", person_name: me?.name || "", by_staff: me?.id || "", note: "labelled at print" });
+      const rack = await db.locations.get(placeLater ? await unassignedRack() : loc);
+      if (!rack || rack.deleted || !inStore(rack) || rack.kind === "bucket") throw new Error("Choose a rack in this company");
+      await recordMovement({ product_id: saved.id, kind: "intake", qty: received * packet, from_loc: null, to_loc: rack.id, person_type: "employee", person_name: me?.name || "", by_staff: me?.id || "", note: "labelled at print" });
     }
     return saved;
     });
@@ -295,12 +320,17 @@ export default function Labels({ args }: { args: string[] }) {
     const job = { p: { ...saved, entry_code: ref || undefined }, qtyOnLabel: Math.max(1, parseInt(qty) || 1), copies: n, line: billSr.trim() || jobs.length + 1 };
     if (/^\d{1,4}$/.test(billSr.trim())) setBillSr(String(Number(billSr.trim()) + 1));
     setLastJob(job);
-    if (print) showStart(printer.start(expandJobs([job]))); else setJobs(j => [...j, job]);
+    if (print) {
+      const result = showStart(printer.start(expandJobs([job])));
+      focusAfterPrint.current = result.started;
+      if (!result.started) setJobs(j => j.reduce((sum, entry) => sum + entry.copies, 0) + job.copies <= 5000 ? [...j, job] : j);
+    } else setJobs(j => [...j, job]);
     toast(`${n} labels ${print ? "prepared" : "queued"} · ${label(saved)}`);
-    // owner, 29 Oct: "I have to type the style again and again" — it stays, selected, so Enter prints it again and
-    // typing a new style simply replaces it
+    // Keep the common fields for the next item. Stock intake must be explicitly enabled again.
     setForm({ ...blankProduct(me?.id || ""), item: form.item, type: form.type, color: form.color, style: form.style, vendor_id: form.vendor_id, vendor_name: form.vendor_name }); setCost("");
-    styleInput.current?.focus({ preventScroll: true }); styleInput.current?.select();
+    setPhotoPrompt(false);
+    setAddStock(false);
+    returnToItem();
     } catch (e: any) { setPrintError(e.message || "Could not prepare labels"); toast(e.message || "Could not prepare labels", true); }
     finally { queueLock.current = false; setQueueBusy(false); }
   };
@@ -335,7 +365,7 @@ export default function Labels({ args }: { args: string[] }) {
   </>;
   // the preview is the sticker as it will print: with the REF CODE and the bill Sr. (owner, 2 Nov: "the reference
   // code prints, but the preview before printing doesn't show it")
-  const previewJob: Job = oldCopy || (form.style.trim() || form.rate > 0 || (!lastJob && !jobs.length) ? { p: { ...form, entry_code: refCode.trim() || undefined } as Product, qtyOnLabel: parseInt(qty) || 1, copies: Number(copies) || 1, line: billSr.trim() || jobs.length + 1 } : lastJob || jobs[jobs.length - 1]);
+  const previewJob: Job = oldCopy || (form.item.trim() || form.style.trim() || (!lastJob && !jobs.length) ? { p: { ...form, entry_code: refCode.trim() || undefined } as Product, qtyOnLabel: parseInt(qty) || 1, copies: Number(copies) || 1, line: billSr.trim() || jobs.length + 1 } : lastJob || jobs[jobs.length - 1]);
 
   return (
     <div className="label-counter">
@@ -357,6 +387,10 @@ export default function Labels({ args }: { args: string[] }) {
           <div className="card label-manual">
             <header><h3 className="grow">Barcode print</h3><div className="row"><button className="btn p" disabled={queueBusy || printer.busy || photoBusy} onClick={() => addJob(true)}>Print barcode</button><button className="btn" disabled={queueBusy || printer.busy || photoBusy} onClick={() => addJob()}>Add to queue</button>{can(me, "purchases.photo") && <button className="btn" title="A whole supplier slip at once: each Enter on the last line adds the next line already filled in from the one above, then one button (Ctrl+Enter) prints every sticker" onClick={() => navigate("labels/bill/type")}>Many lines: type the bill</button>}</div></header>
             <div className="pad stack">
+              <div id="label-photo" className="stack">
+                <ImageAssist product={form} disabled={queueBusy || printer.busy} onBusyChange={setPhotoBusy} onPhoto={photo_id => setForm(current => current.id === form.id ? { ...current, photo_id, photo_url: undefined } : current)} />
+                {photoPrompt && <div className="row" role="status"><span>{form.photo_id ? "Photo attached." : "Take a photo before printing?"}</span><button className="btn sm" disabled={photoBusy || queueBusy || printer.busy} onClick={() => void addJob(true, true)}>{form.photo_id ? "Print with photo" : "Print without photo"}</button></div>}
+              </div>
               {/* Owner, 6 Nov 20:44 + 20:54 (voice): "the barcode was cutting on top — every other day it goes up, down".
                   The roll sits a little differently from day to day; one tap moves every sticker's print up or down. */}
               <div className="row print-nudge" style={{ gap: 6, flexWrap: "wrap" }} role="group" aria-label="Move the print on the sticker">
@@ -374,26 +408,27 @@ export default function Labels({ args }: { args: string[] }) {
                   if (p) { setForm({ ...p }); setQty(String(p.pack || 1)); if (copy) upd({ format: "shop" }); toast("Loaded " + label(p) + (p.item ? "" : " — enter the product name")); } else toast("Not in the system yet — fill it below", true);
                 } catch (error: any) { setOldCopy(null); toast(error.message, true); }
               }} />
-              {oldCopy && <div className="note stack" role="status"><b>Copy a working old sticker</b><span className="sm">This copy keeps the original QR exactly, including its old reference and price. Edits in the item form below apply only to newly generated labels.</span><code style={{ overflowWrap: "anywhere" }}>{oldCopy.sourceQr}</code><div className="row"><button className="btn p" disabled={printer.busy} onClick={() => { const n = Number(copies); if (!Number.isSafeInteger(n) || n < 1 || n > 5000) return toast("Check print quantity (1–5000)", true); showStart(printer.start(expandJobs([{ ...oldCopy, p: { ...oldCopy.p, item: oldCopy.p.item || form.item }, copies: n }]))); }}>Print exact old QR copy</button><button className="btn" onClick={() => setOldCopy(null)}>Use edited item instead</button></div></div>}
+              {oldCopy && <div className="note stack" role="status"><b>Copy a working old sticker</b><span className="sm">This copy keeps the original QR exactly, including its old reference and price. Edits in the item form below apply only to newly generated labels.</span><code style={{ overflowWrap: "anywhere" }}>{oldCopy.sourceQr}</code><div className="row"><button className="btn p" disabled={printer.busy} onClick={() => { const n = Number(copies) * multiplier; if (!Number.isSafeInteger(n) || n < 1 || n > 5000) return toast("Check print quantity (1–5000)", true); showStart(printer.start(expandJobs([{ ...oldCopy, p: { ...oldCopy.p, item: oldCopy.p.item || form.item }, copies: n }]))); }}>Print exact old QR copy</button><button className="btn" onClick={() => setOldCopy(null)}>Use edited item instead</button></div></div>}
               {/* Owner, 1 Nov (voice, with a photo of his old software's BARCODE PRINT box): "Enter, Enter, and it's done".
                   Like that box: Enter moves to the next field, Enter on PRINT prints. What stays the same is kept. */}
               <div className="grid g2 label-manual-fields" onKeyDown={e => {
-                if (e.key !== "Enter" || e.ctrlKey || e.metaKey || e.altKey || e.nativeEvent.isComposing) return;
+                if (e.key === "Escape") { (e.target as HTMLElement).blur(); return; }
+                if (e.defaultPrevented || !["Enter", "Tab"].includes(e.key) || e.ctrlKey || e.metaKey || e.altKey || e.nativeEvent.isComposing) return;
                 const t = e.target as HTMLElement;
-                if (!(t instanceof HTMLInputElement || t instanceof HTMLSelectElement) || t.getAttribute("data-print") === "1") return;
+                if (!(t instanceof HTMLInputElement || t instanceof HTMLSelectElement) || (e.key === "Enter" && t.getAttribute("data-print") === "1")) return;
                 const all = Array.from(e.currentTarget.querySelectorAll<HTMLElement>("input:not([type=checkbox]):not([type=file]):not([disabled]), select:not([disabled])"))
                   .filter(x => x.offsetParent !== null && !x.closest("details:not([open])"));
                 const i = all.indexOf(t);
-                if (i < 0 || i === all.length - 1) return;
+                if (i < 0) return;
                 e.preventDefault();
-                const next = all[i + 1]; next.focus(); if (next instanceof HTMLInputElement) next.select();
+                const next = all[(i + (e.shiftKey ? -1 : 1) + all.length) % all.length]; next.focus(); if (next instanceof HTMLInputElement) next.select();
               }}>
                 <label className="f lf-item">ITEM
-                  <input className="in" list="litems" value={form.item} onChange={e => { const v = e.target.value.toUpperCase(); set("item", v); const c = verifiedCodeFor(v); if (c && !form.item_code) set("item_code", c); }} autoFocus />
+                  <input ref={itemInput} className="in" list="litems" value={form.item} onChange={e => { const item = e.target.value.toUpperCase(); setForm(p => ({ ...p, item, item_code: verifiedCodeFor(item) || undefined })); }} autoFocus />
                   <datalist id="litems">{[...new Set([...items, ...DEFAULT_ITEMS, ...Object.values(VERIFIED_ITEM_CODES).map(v => v.name)])].map(i => <option key={i} value={i} />)}</datalist></label>
                 <label className="f lf-type">TYPE
                   <select aria-label="TYPE" className="in" value={form.type} onChange={e => set("type", e.target.value)}>{DEFAULT_TYPES.map(t => <option key={t}>{t}</option>)}</select></label>
-                <label className="f lf-style">STYLE<input ref={styleInput} className="in mono" value={form.style} onChange={e => set("style", e.target.value.toUpperCase())} placeholder="K5209/59SH" /></label>
+                <label className="f lf-style">STYLE<input className="in mono" value={form.style} onChange={e => set("style", e.target.value.toUpperCase())} placeholder="K5209/59SH" /></label>
                 <label className="f lf-ref" title="Printed on the sticker's Reference line. Remembered for the next stickers.">REF CODE<input className="in mono" value={refCode} maxLength={24} onChange={e => { const v = e.target.value.toUpperCase(); setRefCode(v); void setSetting("label_ref_code", v); }} placeholder="K291026" /></label>
                 <label className="f lf-color">COLOR<input className="in mono" value={form.color} onChange={e => set("color", e.target.value.toUpperCase())} placeholder="K/GBN" /></label>
                 <label className="f lf-tk">TK<input className="in mono" value={form.tk} onChange={e => set("tk", e.target.value.toUpperCase())} /></label>
@@ -407,7 +442,6 @@ export default function Labels({ args }: { args: string[] }) {
                 <label className="f lf-num" title="Line no. on the supplier's bill">BILL SR<input className="in mono" inputMode="numeric" value={billSr} placeholder={String(jobs.length + 1)} onChange={e => setBillSr(e.target.value.replace(/[^0-9A-Za-z\-/]/g, "").slice(0, 9))} /></label>
                 <label className="f lf-num" title="How many labels to print — Enter here prints">PRINT<input data-print="1" className="in mono" inputMode="numeric" value={copies} onChange={e => setCopies(e.target.value.replace(/\D/g, ""))}
                   onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void addJob(true); } }} /></label>
-                <div className="f label-item-photo lf-photo"><span>PHOTO</span><PhotoButton value={form.photo_id} label="Photo" disabled={queueBusy || printer.busy} onBusyChange={setPhotoBusy} onChange={photo_id => setForm(current => current.id === form.id ? { ...current, photo_id } : current)} /></div>
                 <details className="label-advanced" open={cfg.format === "shop"}><summary>More details</summary><div className="grid g2">
                 <label className="f">MODEL / ARTICLE No.<input className="in mono" value={form.model || ""} onChange={e => set("model", e.target.value.toUpperCase() || undefined)} placeholder="vendor's article no" /></label>
 
@@ -416,9 +450,26 @@ export default function Labels({ args }: { args: string[] }) {
 
                 </div></details>
               </div>
-              <label className="row sm"><input type="checkbox" checked={addStock} onChange={e => setAddStock(e.target.checked)} /> These are new packets — also add them to stock</label>
-              {addStock && <RackPicker value={loc} onChange={setLoc} label="Into rack" />}
-              <div className="xs mut">Enter in PRINT prints. Item, style, ref code, colour, supplier and packet stay ready — type over the style for the next one.</div>
+              <div className="row">
+                <label className="f">Sticker multiplier<select className="in" value={multiplier} onChange={e => setMultiplier(Number(e.target.value))}>
+                  <option value={1}>×1</option><option value={2}>×2</option><option value={3}>×3</option>
+                </select></label>
+                <span className="sm">{(Number(copies) || 0) * multiplier} stickers to print</span>
+              </div>
+              {can(me, "stock.in") && <label className="row sm"><input type="checkbox" checked={addStock} onChange={e => setAddStock(e.target.checked)} /> Receive new physical packets into stock</label>}
+              {addStock && <div className="grid g2">
+                <label className="f">Physical packets received<input className="in mono" inputMode="numeric" value={packets} onChange={e => setPackets(e.target.value.replace(/\D/g, ""))} />
+                  <span className="xs mut">{(Number(packets) || 0) * (Number(qty) || 0)} pieces added to stock</span>
+                </label>
+                <div className="stack">
+                  <label className="row sm"><input type="checkbox" checked={placeLater} onChange={e => setPlaceLater(e.target.checked)} /> Assign rack later</label>
+                  {placeLater ? <span className="xs mut">Receive into Unassigned stock. Use Stock → Move to place the pieces later.</span> : <>
+                  <RackPicker value={loc} onChange={setLoc} label="Into rack" />
+                  <button className="btn sm" disabled={!loc} onClick={async () => { await setSetting(rackKey, loc); toast("Default intake rack saved for this company on this device"); }}>Remember rack for intake</button></>}
+                </div>
+              </div>}
+              <div className="xs mut">Enter in PRINT prints. Tab and Enter cycle through the item fields. Esc or a click lets you move to other controls.</div>
+              <StickerQuickBar cfg={cfg} onChange={setCfg} onSettings={() => setSettingsOpen(true)} />
             </div>
           </div>
           {jobs.length > 0 && (

@@ -7,13 +7,13 @@ const remote = vi.hoisted(() => ({
   rows: {} as Record<string, CloudRow[]>, pages: [] as Page[],
   afterPage: undefined as undefined | ((table: string, page: number) => Promise<void>),
   failure: undefined as undefined | { table: string; page: number },
-  from: vi.fn(),
+  from: vi.fn(), visitorSync: false, upserts: [] as CloudRow[],
 }));
 vi.mock("@supabase/supabase-js", () => ({ createClient: () => ({
   auth: { getSession: async () => ({ data: { session: { user: { email: "owner@example.test" } } } }) },
-  from: remote.from,
+  from: remote.from, rpc: async () => ({ data: remote.visitorSync, error: null }),
 }) }));
-import { db, getSetting, setSetting } from "../src/lib/db";
+import { db, getSetting, put, setSetting } from "../src/lib/db";
 import { MAIN_STORE, setScope } from "../src/lib/scope";
 import { setCloudSyncEnabled } from "../src/lib/cloudMode";
 import { onSync, resetClient, syncNow, type SyncState } from "../src/lib/sync";
@@ -24,10 +24,16 @@ const pagesOf = (table: string) => remote.pages.filter(page => page.table === ta
 
 // An in-memory cloud query model: filtering, two-column order and server page limits are applied independently.
 function cloudQuery(table: string) {
-  let since = "", filter: string | undefined;
+  let since = "", filter: string | undefined, excludeVisits = false;
   const order: string[] = [];
   const query = {
     select: () => query,
+    not: (column: string, operator: string, pattern: string) => {
+      expect([column, operator, pattern]).toEqual(["id", "like", "visit:%"]);
+      excludeVisits = true;
+      return query;
+    },
+    upsert: async (rows: CloudRow[]) => { remote.upserts.push(...rows); return { error: null }; },
     gt: (column: string, value: string) => { expect(column).toBe("updated_at"); since = value; return query; },
     or: (value: string) => { filter = value; return query; },
     order: (column: string) => { order.push(column); return query; },
@@ -41,7 +47,7 @@ function cloudQuery(table: string) {
         expect(JSON.parse(match[1])).toBe(JSON.parse(match[2]));
         after = { time: JSON.parse(match[1]), id: JSON.parse(match[3]) };
       }
-      const rows = (remote.rows[table] || []).filter(r => Date.parse(r.updated_at) > Date.parse(since)
+      const rows = (remote.rows[table] || []).filter(r => (!excludeVisits || !r.id.startsWith("visit:")) && Date.parse(r.updated_at) > Date.parse(since)
         && (!after || Date.parse(r.updated_at) > Date.parse(after.time) || (r.updated_at === after.time && r.id > after.id)))
         .sort((a, b) => Date.parse(a.updated_at) - Date.parse(b.updated_at) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).slice(0, size);
       const page = pagesOf(table).length + 1;
@@ -57,7 +63,7 @@ function cloudQuery(table: string) {
 beforeEach(async () => {
   await Promise.all(db.tables.map(t => t.clear()));
   setScope(MAIN_STORE, "owner"); resetClient();
-  remote.rows = {}; remote.pages = []; remote.afterPage = undefined; remote.failure = undefined;
+  remote.rows = {}; remote.pages = []; remote.visitorSync = false; remote.upserts = []; remote.afterPage = undefined; remote.failure = undefined;
   remote.from.mockReset().mockImplementation(cloudQuery);
   vi.stubGlobal("navigator", { onLine: true });
   await setSetting("cloud", { url: "https://shop.supabase.co", key: "anon-test" });
@@ -143,4 +149,24 @@ describe("cloud pull pagination", () => {
     expect(await db.movements.count()).toBe(1001);
     expect((await db.stock.get("p|rack"))?.qty).toBe(1001);
   });
+});
+
+
+it("syncs regular config while keeping visits queued until company protection is available", async () => {
+  const localVisit = "visit:" + MAIN_STORE + ":local";
+  const remoteVisit = "visit:" + MAIN_STORE + ":remote";
+  remote.rows.config = [{ id: remoteVisit, updated_at: stamp, value: { name: "From another counter" } }];
+  await put("config", { id: localVisit, updated_at: stamp, value: { name: "At this counter" } });
+  await put("config", { id: "shop", updated_at: stamp, value: {} });
+
+  await syncNow();
+  expect(remote.upserts.map(r => r.id)).toEqual(["shop"]);
+  expect(await db.config.get(remoteVisit)).toBeUndefined();
+  expect(await db.outbox.count()).toBe(1);
+
+  remote.visitorSync = true;
+  await syncNow();
+  expect(remote.upserts.map(r => r.id)).toEqual(["shop", localVisit]);
+  expect(await db.config.get(remoteVisit)).toBeDefined();
+  expect(await db.outbox.count()).toBe(0);
 });

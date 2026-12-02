@@ -78,6 +78,7 @@ function PartyList() {
         </div>
         <a className="btn sm" href="#/tour">Map &amp; tour</a>
         <a className="btn sm" href="#/desk">Repairs &amp; complaints</a>
+        <a className="btn sm" href="#/desk/visits">Visitor log</a>
       </div>
       {view !== "dues" && <div className="xs mut" style={{ marginBottom: 8 }}>Last 12 months. A = top 20% by purchase, B = next 30%, C = rest. Points = 1 per ₹1,000 bought. "Not coming back" = no bill for twice their usual gap (at least 30 days).</div>}
       <div className="list">
@@ -85,7 +86,7 @@ function PartyList() {
           <a key={p.id} href={"#/customers/" + p.id}>
             <Thumb photo_id={p.photo_id} url={p.photo_url} text={p.name} size={40} />
             <span className="grow"><b className="sm">{p.name}</b> {stats.get(p.id) && <span className={"pill " + (stats.get(p.id)!.grade === "A" ? "ok" : "")}>{stats.get(p.id)!.grade} · #{stats.get(p.id)!.rank}</span>}
-              <div className="xs mut">{p.city || p.tier}{stats.get(p.id) ? ` · ${stats.get(p.id)!.points} pts · buys ${stats.get(p.id)!.top.join(", ").toLowerCase() || "—"}${stats.get(p.id)!.gapDays ? ` · comes every ~${stats.get(p.id)!.gapDays} days` : ""}` : ""}</div>
+              <div className="xs mut">{[p.phone || p.id.slice(-6).toUpperCase(), p.city || p.tier].join(" · ")}{stats.get(p.id) ? ` · ${stats.get(p.id)!.points} pts · buys ${stats.get(p.id)!.top.join(", ").toLowerCase() || "—"}${stats.get(p.id)!.gapDays ? ` · comes every ~${stats.get(p.id)!.gapDays} days` : ""}` : ""}</div>
               {callIds.has(p.id) && <div className="xs" style={{ color: "var(--warn, #b7791f)" }}>Call back {callIds.get(p.id)!.callback}{callIds.get(p.id)!.wants ? " · wants " + callIds.get(p.id)!.wants : ""}</div>}
               {view === "gone" && stats.get(p.id) && <div className="xs" style={{ color: "var(--bad)" }}>Last bill {stats.get(p.id)!.daysSince} days ago · {stats.get(p.id)!.why.filter(w => seeDues || !w.includes("due")).join(" · ")}</div>}</span>
             {!seeDues ? null : b > 0 ? <b className="mono" style={{ color: "var(--bad)" }}>{rupees(b)}</b> : b < 0 ? <span className="pill ok">advance {rupees(-b)}</span> : <span className="xs mut">clear</span>}

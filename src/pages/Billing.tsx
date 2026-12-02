@@ -7,7 +7,7 @@ import { balances } from "../lib/ledger";
 import { companyKindNow, typeForCompany, estimatesOnly } from "../lib/scope";
 import { upiAccounts, qrAccount, NO_QR, type UpiAccount } from "../lib/upi";
 import { askText } from "../components/AskHost";
-import { parkBillingDraft, resumeBillingDraft } from "../lib/billing-drafts";
+import { activeDraftKey, readActiveDraft, parkBillingDraft, resumeBillingDraft } from "../lib/billing-drafts";
 import { publicOrigin } from "../lib/platform";
 import { DeleteButton } from "../components/DeleteButton";
 import { confirmDelete, confirmAsk } from "../lib/confirm-delete";
@@ -31,7 +31,7 @@ import { discError, newBill, withEstimateDiscount, lineFrom, priceFor, totals, g
 import { voiceBill } from "../lib/ai";
 import { useApp, toast, beep, go } from "../lib/app";
 import { can } from "../lib/roles";
-import { usePrivate, unlock, lockNow, getPrivate, isOpen, isEstimate } from "../lib/privacy";
+import { usePrivate, unlock, showEstimates, getPrivate, isOpen, isEstimate } from "../lib/privacy";
 import { Icon } from "../components/Icon";
 import { billAmount, toPaise } from "../lib/format";
 import { useEstimateAmount, useTradeDivisor, toCode, fromCode, discToCode, discFromCode } from "../lib/tradeCode";
@@ -308,6 +308,8 @@ export default function Billing({ args }: { args: string[] }) {
   const itemNames = useLiveQuery(() => db.config.get("item_codes"), []);
   const staff = useLiveQuery(() => db.staff.filter(s => inStore(s) && !!s.active && !s.deleted).toArray(), [], []);
 
+  const draftStore = currentStore();
+  const draftKey = activeDraftKey(draftStore);
   /* load shop profile + a resumed bill (#/bill/<id>) or the unsaved draft on this device */
   useEffect(() => {
     (async () => {
@@ -317,10 +319,10 @@ export default function Billing({ args }: { args: string[] }) {
       setTagWithRoll(await getSetting<boolean>("bag_tags_with_roll", true));
       setCashWithBill(await getSetting<boolean>("cash_slip_with_bill", true));
       if (args[0]) { const x = await db.bills.get(args[0]); if (x && inStore(x) && (!isEstimate(x) || isOpen())) { setBox(selectedBox(x)); setB(x.status === "hold" ? { ...x, items: mergeBillLines(x.items) } : x); return; } }
-      const d = await getSetting<BillingDraft | null>("draft_bill", null);
+      const d = await readActiveDraft(draftStore);
       // a draft from the other company (owner, 23 Oct: two companies) stays there, kept safe in Held
       const fits = (x: Bill) => inStore(x) && typeForCompany(x.bill_type) === x.bill_type;
-      if (d && d.items.length && (!fits(d) || (d.bill_type === "estimate" && !isOpen()))) await parkBillingDraft(d, selectedBox(d), s).catch(() => {});
+      if (d && inStore(d) && d.items.length && (!fits(d) || (d.bill_type === "estimate" && !isOpen()))) await parkBillingDraft(d, selectedBox(d), s).catch(() => {});
       const want = typeForCompany("gst") as Bill["bill_type"];
       const restored = d && fits(d) && d.status === "hold" && !d.no && (d.bill_type !== "estimate" || isOpen()) ? d : await resumeBillingDraft(want);
       setBox(restored ? selectedBox(restored) : 1);
@@ -328,7 +330,7 @@ export default function Billing({ args }: { args: string[] }) {
       setB(restored ? usualOn({ ...restored, items: mergeBillLines(restored.items) }, s) : withEstimateDiscount(newBill(me?.id || "", s, want), s));
     })();
   }, [args[0]]);
-  useEffect(() => { if (b && !b.no) setSetting("draft_bill", { ...b, selected_box: box }); }, [b, box]);
+  useEffect(() => { if (b && !b.no) setSetting(draftKey, { ...b, selected_box: box }); }, [b, box]);
   useEffect(() => { if (!b) return; (async () => {
     const cc = await counterCode(); const n = (await getSetting<number>(`seq_${seriesOf(b.bill_type)}_${fy()}_${cc}`, 0)) + 1;
     setNextNo(`${seriesOf(b.bill_type)}/${fy().slice(0, 2)}${cc}${String(n).padStart(4, "0")}`);
@@ -341,7 +343,7 @@ export default function Billing({ args }: { args: string[] }) {
   useEffect(() => {
     if (priv || !b || b.bill_type !== "estimate") return;
     // Keep the locked estimate in Held, then return to the separate invoice draft.
-    if (b.items.length) toast("Estimate kept safe — unlock, then press Estimate to continue it");
+    if (b.items.length) toast("Estimate kept safe — double-click Tax invoice to reopen it");
     void openDocument("gst");
   }, [priv]);
   async function openDocument(type: Bill["bill_type"], heldBill?: Bill) {
@@ -354,7 +356,7 @@ export default function Billing({ args }: { args: string[] }) {
       if (heldBill && (!held || held.deleted || held.no || held.status !== "hold" || !inStore(held))) throw new Error("This held bill is no longer available");
       if (current && current.id !== held?.id) await parkBillingDraft(current, boxRef.current, shop);
       const draft = held || await resumeBillingDraft(type);
-      if ((type === "estimate" || (draft && isEstimate(draft))) && !isOpen()) throw new Error("Unlock estimates before resuming");
+      if ((type === "estimate" || (draft && isEstimate(draft))) && !isOpen()) throw new Error("Open estimates from the invoice before resuming");
       if (billRef.current?.id !== current?.id) throw new Error("Bill changed — choose the document again");
       const next = draft ? usualOn(draft, shop) : withEstimateDiscount(newBill(me?.id || "", shop, type), shop);
       setBox(selectedBox(next));
@@ -365,11 +367,13 @@ export default function Billing({ args }: { args: string[] }) {
     finally { switchingRef.current = false; setSwitching(false); }
   }
   const press = useRef<any>(0);
-  /* owner, 23 Oct: "double-click for estimates is not needed when the companies are separate" — in the
-     tax-invoice company estimates live in the other company, so the title does nothing there */
-  const hintProps = companyKindNow() === "gst" ? {} : {
-    onDoubleClick: () => !priv && setAskCode(true),
-    onPointerDown: () => { press.current = setTimeout(() => !priv && setAskCode(true), 700); },
+  const openFromInvoice = () => {
+    if (companyKindNow() === "gst" || (!can(me, "estimates.open") && !priv)) return;
+    if (isOpen()) void openDocument("estimate"); else setAskCode(true);
+  };
+  const hintProps = {
+    onDoubleClick: openFromInvoice,
+    onPointerDown: () => { press.current = setTimeout(openFromInvoice, 700); },
     onPointerUp: () => clearTimeout(press.current), onPointerLeave: () => clearTimeout(press.current),
   };
   const set = (patch: Partial<Bill>) => setB(x => (x ? { ...x, ...patch } : x));
@@ -491,7 +495,7 @@ export default function Billing({ args }: { args: string[] }) {
     }
     if (r.startsWith("#") && r.length > 1 && companyKindNow() !== "gst") { // typed code in the scan box (not in the tax-invoice company)
       setQ("");
-      if (await unlock(r.slice(1))) { await openDocument("estimate"); beep(); } else { beep(false); toast("Not found", true); }
+      if (await unlock(r.slice(1))) { showEstimates(); await openDocument("estimate"); beep(); } else { beep(false); toast("Not found", true); }
       return "";
     }
     if (isRfidTag(r)) {
@@ -693,7 +697,7 @@ export default function Billing({ args }: { args: string[] }) {
        recorded". One short line now; the full list is on the bill (Bills › the bill) and in Stock › Products. */
     if (done.oversold?.length) { const n = done.oversold.length, pcs = done.oversold.reduce((a, o) => a + o.qty, 0);
       toast(n <= 2 ? "Billed more than in stock: " + done.oversold.map(o => `${o.item} (${o.qty})`).join(", ") : `${n} items (${pcs} pcs) billed more than was entered in stock — Stock › Products › “Stock not entered” lists them`, true); }
-    await setSetting("draft_bill", null);
+    await setSetting(draftKey, null);
     if (bags) setBagBill(done);
     if (print) printWithSlips(done);
     if (share) await shareBill(done, shop);
@@ -706,7 +710,7 @@ export default function Billing({ args }: { args: string[] }) {
     if (savingRef.current || switchingRef.current) return;
     if (!b?.items.length) return toast("Nothing to hold", true);
     if (!b.remarks?.trim()) { toast("Write a remark before Hold — customer, reason or what is pending.", true); remarksRef.current?.focus(); return; }
-    await parkBillingDraft(b, box, shop); await setSetting("draft_bill", null);
+    await parkBillingDraft(b, box, shop); await setSetting(draftKey, null);
     toast("Bill on hold — F4 to bring it back"); setB(withEstimateDiscount(newBill(me?.id || "", shop, b.bill_type), shop)); setBox(1);
   }
   async function doVoice(audio?: Blob, text?: string) {
@@ -813,9 +817,9 @@ export default function Billing({ args }: { args: string[] }) {
         {companyKindNow() === "estimate" || estimatesOnly() ? <div className="row" style={{ gap: 8 }}><div className="pos-title"><b>Estimate</b><span className="xs mut">{companyKindNow() === "estimate" ? "estimate company" : "estimates"}</span></div></div>
         : priv && companyKindNow() !== "gst" ? <div className="seg" role="group" aria-label="Bill type">
           <button aria-pressed={b.bill_type === "estimate"} onClick={() => void openDocument("estimate")}>Estimate</button>
-          <button aria-pressed={b.bill_type === "gst"} onClick={() => void openDocument("gst")}>GST Invoice</button>
+          <button aria-pressed={b.bill_type === "gst"} onDoubleClick={openFromInvoice} onClick={() => void openDocument("gst")}>GST Invoice</button>
           <button aria-pressed={b.bill_type === "challan"} onClick={() => void openDocument("challan")}>Challan</button>
-          {me?.role !== "owner" && <button onClick={() => lockNow()} title="Close estimates" aria-label="Close estimates">✓</button>}
+
         </div> : <div className="row" style={{ gap: 8, flexWrap: "nowrap" }}>
           {/* no lock sign anywhere (owner, 23 Oct): someone allowed to open estimates double-clicks or holds the title */}
           <div className="pos-title" {...hintProps}><b>{b.bill_type === "challan" ? "Delivery challan" : "Tax invoice"}</b><span className="xs mut">{b.bill_type === "challan" ? "goods out · no money" : b.gst_rate + "% GST"}</span></div>
@@ -1015,7 +1019,7 @@ export default function Billing({ args }: { args: string[] }) {
       {custOpen && <CustomerPicker bill={b} onPick={p => { set(p); setCustOpen(false); scanRef.current?.focus(); }} onClose={() => setCustOpen(false)} />}
       {sheet && <ScanSheet onCode={onCode} onClose={() => setSheet(false)} lines={t.items.length} pcs={t.total_qty} net={shownNet(t.net, b)} last={t.items[t.items.length - 1]} />}
       {pairOpen && <PairPhone id={pairId} peers={peers} onNew={async () => { const id = Math.random().toString(36).slice(2, 10); await setSetting("remote_id", id); setPairId(id); }} onClose={() => setPairOpen(false)} />}
-      {askCode && <CodePrompt onDone={ok => { setAskCode(false); if (ok) void openDocument("estimate"); }} />}
+      {askCode && <CodePrompt pin={me?.pin} onDone={ok => { setAskCode(false); if (ok) void openDocument("estimate"); }} />}
       {held && <HeldBills activeId={b.id} onPick={x => { setHeld(false); void openDocument(x.bill_type, x); }} onClose={() => setHeld(false)} />}
       {bagBill && <BagLabels bill={bagBill} onClose={() => setBagBill(null)} />}
       {printing && <PrintBill b={printing.bill} shop={shop} format={printing.fmt} slips={printing.slips} onDone={() => { setPrinting(null); if (printing.bags) setBagBill(printing.bill); }} />}
@@ -1106,7 +1110,7 @@ function CustomerPicker({ bill, onPick: onPick0, onClose: onClose0 }: { bill: Bi
     const phone = form.phone.replace(/\D/g, "").replace(/^91(?=\d{10}$)/, "");
     if (phone && phone.length !== 10) return toast("Mobile number should have 10 digits", true);
     const same = phone ? parties.find(p => p.phone.replace(/\D/g, "").endsWith(phone)) : undefined;
-    if (same) { toast(`${same.name} already has ${phone} — picked them`); return pick(same); }
+    if (same && !await confirmAsk(`${same.name} already uses ${phone}. Save a separate customer with the same mobile number?`, { yes: "Save separate customer" })) return;
     const p = { ...form, name: form.name.trim().toUpperCase(), phone, gstin: form.gstin.trim().toUpperCase(), state: form.state.trim() || "Delhi" };
     await put("parties", p);
     if (fu.wants.trim() || fu.callback) await saveFollow(p.id, { wants: fu.wants.trim(), callback: fu.callback, note: "", by: "" });
@@ -1154,10 +1158,16 @@ function CustomerPicker({ bill, onPick: onPick0, onClose: onClose0 }: { bill: Bi
     <Modal title="Customer" onClose={onClose}>
       <div className="stack">
         <input className="in" autoFocus placeholder="Name, mobile or city" value={q} onChange={e => setQ(e.target.value)}
-          onKeyDown={e => { if (e.key === "Enter") list[0] ? pick(list[0]) : create(); }} />
+          onKeyDown={e => {
+            if (e.key !== "Enter" || !q.trim()) return;
+            e.preventDefault();
+            if (list.length === 1) pick(list[0]);
+            else if (!list.length) create();
+            else toast("Several customers match. Select one by mobile or create a new customer.");
+          }} />
         <div className="stack" style={{ gap: 6, maxHeight: 320, overflow: "auto" }}>
           {list.map(p => <button key={p.id} className="item" onClick={() => pick(p)}><Thumb photo_id={p.photo_id} url={p.photo_url} text={p.name} size={36} />
-            <span className="grow"><b>{p.name}</b><div className="xs mut">{p.city}</div></span><span className="pill">{p.tier}</span></button>)}
+            <span className="grow"><b>{p.name}</b><div className="xs mut">{[p.phone, p.city, p.id.slice(-6).toUpperCase()].filter(Boolean).join(" · ")}</div></span><span className="pill">{p.tier}</span></button>)}
           {!list.length && <div className="mut sm">No match.</div>}
         </div>
         <PhotoButton webcam value={photo} onChange={setPhoto} label="Customer photo" />
@@ -1254,17 +1264,20 @@ function HeldBills({ activeId, onPick, onClose }: { activeId: string; onPick: (b
 }
 
 /* The discreet door to estimates: the owner's hint, then the code. Nothing on screen says "estimate". */
-function CodePrompt({ onDone }: { onDone: (ok: boolean) => void }) {
+function CodePrompt({ pin, onDone }: { pin?: string; onDone: (ok: boolean) => void }) {
+  const { me } = useApp();
+  const canUseEstimatePin = me?.role === "owner";
   const [hint, setHint] = useState<string | null>(null);
   const [code, setCode] = useState("");
   const [bad, setBad] = useState(false);
   useEffect(() => { getPrivate().then(c => setHint(c ? c.hint || "" : null)); }, []);
   return (
     <Modal title="Enter code" onClose={() => onDone(false)}>
-      <form className="stack" onSubmit={async e => { e.preventDefault(); if (await unlock(code)) onDone(true); else { setBad(true); setCode(""); } }}>
-        {hint === null ? <div className="sm mut">No code has been set on this system yet. The owner sets it in Settings.</div>
+      <form className="stack" onSubmit={async e => { e.preventDefault(); if ((pin && code === pin && canUseEstimatePin) || await unlock(code)) { showEstimates(); onDone(isOpen()); } else { setBad(true); setCode(""); } }}>
+        {hint === null && !(pin && canUseEstimatePin) ? <div className="sm mut">No code has been set on this system yet. The owner sets it in Settings.</div>
           : <>{hint && <div className="sm mut">Hint: {hint}</div>}
-            <input className={"in mono" + (bad ? " bad" : "")} type="password" inputMode="numeric" autoFocus autoComplete="off" value={code} onChange={e => { setCode(e.target.value); setBad(false); }} />
+            <input className={"in mono" + (bad ? " bad" : "")} type="password" aria-label="PIN or estimate code" autoFocus autoComplete="off" value={code} onChange={e => { setCode(e.target.value); setBad(false); }} />
+            {bad && <span role="alert" className="sm bad">PIN or code not recognised</span>}
             <button className="btn p">Open</button></>}
       </form>
     </Modal>

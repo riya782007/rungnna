@@ -7,7 +7,7 @@ import { billJob } from "../lib/escpos";
 import { billItems, billItemsText } from "../lib/itemSummary";
 import { createPortal } from "react-dom";
 import type { Bill } from "../lib/db";
-import { due, docName, taxSummary, type Shop } from "../lib/billing";
+import { due, docName, isDiscountCredit, taxSummary, type Shop } from "../lib/billing";
 import { placeCode, GST_STATES } from "../lib/states";
 import { documentAmount, documentDiscount } from "../lib/estimate-display";
 import { qrSvg } from "../lib/qr";
@@ -55,7 +55,7 @@ export function InvoiceSheet({ b, shop, format, copy, feed = 0 }: { b: Bill; sho
      in Hindi and English so it can never be mistaken for a bill — by the party, by a salesman,
      or by an inspector reading it a year later. A numbered tax invoice never carries it. */
   const notExecuted = format !== "packing" && (b.bill_type === "estimate" || (b.bill_type !== "return" && !b.no));
-  const taxDoc = b.bill_type === "gst" || (b.bill_type === "return" && b.src_type === "gst");
+  const taxDoc = b.bill_type === "gst" || (b.bill_type === "return" && b.src_type === "gst" && !isDiscountCredit(b));
   const byRate = taxDoc ? taxSummary(b, "rate", shop.hsn) : [];
   const byHsn = taxDoc ? taxSummary(b, "hsn", shop.hsn) : [];
   const pct = (r: number) => (Math.round(r * 100) / 100).toString();

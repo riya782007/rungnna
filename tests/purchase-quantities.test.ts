@@ -129,3 +129,13 @@ describe("Enter on Pcs in box (owner, 24 Nov: 144 pcs, packets of 1, 12 stickers
     expect(rows[2]).toMatchObject({ pack: "6", stickers: "" });
   });
 });
+
+
+it("triples full and partial packet stickers without increasing stock", async () => {
+  const saved = await savePhotoPurchase([{ ...row, qty: "15", pack: "6" }], {
+    by: "o", rack: "rack", supplierId: "supplier", billNo: "TRIPLE", labelMultiplier: 3, note: "",
+  });
+  const jobs = purchaseLabelJobs(saved, await db.products.toArray());
+  expect(jobs).toMatchObject([{ qtyOnLabel: 6, copies: 6 }, { qtyOnLabel: 3, copies: 3 }]);
+  expect((await db.stock.toArray())[0].qty).toBe(15);
+});

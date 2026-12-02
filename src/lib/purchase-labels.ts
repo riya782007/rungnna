@@ -20,14 +20,16 @@ export function purchaseLabelJobs(purchase: Purchase, products: Product[]): Purc
     const stored = map.get(line.product_id);
     const p = stored ? { ...stored, entry_code: line.entry_code } : undefined, pack = line.label_pack ?? line.pack ?? 1;
     if (line.print_qty !== undefined && (!Number.isSafeInteger(line.print_qty) || line.print_qty < 0 || line.print_qty > 5000)) throw new Error("Check purchase sticker quantities");
+    const multiplier = line.label_multiplier ?? 1;
+    if (![1, 2, 3].includes(multiplier)) throw new Error("Check purchase label multiplier");
     if (line.print_qty === 0) return [];
     if (!p || p.deleted || !p.item.trim()) throw new Error("A purchase item is missing its product/name. Review it before printing.");
     if (!Number.isSafeInteger(line.qty) || line.qty < 1 || !Number.isSafeInteger(pack) || pack < 1) throw new Error("Check purchase label quantities");
-    if (line.print_qty !== undefined) return [{ p, qtyOnLabel: pack, copies: line.print_qty, line: sr }];
+    if (line.print_qty !== undefined) return [{ p, qtyOnLabel: pack, copies: line.print_qty * multiplier, line: sr }];
     const full = Math.floor(line.qty / pack), remainder = line.qty % pack;
     return [
-      ...(full ? [{ p, qtyOnLabel: pack, copies: full, line: sr }] : []),
-      ...(remainder ? [{ p, qtyOnLabel: remainder, copies: 1, line: sr }] : []),
+      ...(full ? [{ p, qtyOnLabel: pack, copies: full * multiplier, line: sr }] : []),
+      ...(remainder ? [{ p, qtyOnLabel: remainder, copies: multiplier, line: sr }] : []),
     ];
   });
   if (!jobs.length && !purchase.items.length) throw new Error("This purchase has no items to print");

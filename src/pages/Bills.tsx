@@ -11,7 +11,7 @@ import { db, put, getSetting, type Bill, type BillType, type Payment } from "../
 import { BagLabels, ManyBagLabels } from "../components/BagLabels";
 import { GstBill } from "../components/GstBill";
 import { inStore } from "../lib/scope";
-import { priceFor, wholesaleNet, due, getShop, voidBill, convertToGst, shareBill, billText, waLink, deleteEstimates, totals, gstLabel, isSale, docName, docShort, DEFAULT_SHOP, type Shop } from "../lib/billing";
+import { priceFor, wholesaleNet, canCreditDiscount, saveRetailDiscount, outstandingDiscountCredit, isDiscountCredit, due, getShop, voidBill, convertToGst, shareBill, billText, waLink, deleteEstimates, totals, gstLabel, isSale, docName, docShort, DEFAULT_SHOP, type Shop } from "../lib/billing";
 import { canMerge, mergeable, mergeBills, mergeLines, splitBill, splittable, returnable, returnableBill, buildReturn, saveReturn } from "../lib/docs";
 import { usePrivate, visibleBill, lockNow, isEstimate } from "../lib/privacy";
 import { Icon } from "../components/Icon";
@@ -54,6 +54,12 @@ function BillList() {
   const searchOnly = !all && q.trim().length < 3;
   const list = searchOnly ? [] : bills.filter(b => inStore(b) && visibleBill(b, open) && (!type || b.bill_type === type) && (!status || b.status === status) &&
     (!q || (b.no + " " + b.party_name + " " + b.party_phone).toLowerCase().includes(q.toLowerCase())));
+  const discountCredits = new Map<string, number>();
+  for (const note of bills) {
+    if (!note.return_of || !inStore(note) || note.deleted || note.status !== "final" || !isDiscountCredit(note)) continue;
+    discountCredits.set(note.return_of, (discountCredits.get(note.return_of) || 0) + note.net - note.paid);
+  }
+  const balanceDue = (bill: Bill) => due(bill) - (discountCredits.get(bill.id) || 0);
   const fin = list.filter(b => b.status === "final" && isSale(b));
   const sum = (f: (b: Bill) => number) => fin.reduce((a, b) => a + f(b), 0);
   const ests = list.filter(b => b.bill_type === "estimate");
@@ -82,7 +88,7 @@ function BillList() {
         <div className="tile"><div className="k">Sales</div><div className="v">{rupees(sum(b => b.net))}</div><div className="xs mut">{fin.length} bills{cns.length ? ` · returns ${rupees(cns.reduce((a, b) => a + b.net, 0))}` : ""}</div></div>
         <div className="tile"><div className="k">GST invoices</div><div className="v">{rupees(fin.filter(b => b.bill_type === "gst").reduce((a, b) => a + b.net, 0))}</div><div className="xs mut">GST {rupees(sum(b => b.gst))}</div></div>
         {open && <div className="tile"><div className="k">Estimates</div><div className="v">{rupees(fin.filter(b => b.bill_type === "estimate").reduce((a, b) => a + b.net, 0))}</div><div className="xs mut">{fin.filter(b => b.bill_type === "estimate").length} bills</div></div>}
-        <div className="tile"><div className="k">Credit given</div><div className="v" style={{ color: "var(--rose)" }}>{rupees(sum(b => Math.max(0, due(b))))}</div><div className="xs mut">{sum(b => b.total_qty)} pieces sold</div></div>
+        <div className="tile"><div className="k">Credit given</div><div className="v" style={{ color: "var(--rose)" }}>{rupees(sum(b => Math.max(0, balanceDue(b))))}</div><div className="xs mut">{sum(b => b.total_qty)} pieces sold</div></div>
       </div>}
       <div className="card pad stack" style={{ marginBottom: 12 }}>
         <div className="row">
@@ -112,7 +118,7 @@ function BillList() {
             <td>{b.party_name || "Walk-in"}<div className="xs mut">{b.party_phone}</div></td>
             <td className="xs">{when(b.at)}</td><td className="r mono">{b.total_qty}</td>
             <td className="r mono b" style={b.bill_type === "return" ? { color: "var(--ok)" } : undefined}>{b.bill_type === "return" ? "−" : ""}{shownNet(b.net, b, rupees)}</td>
-            <td className="r mono" style={{ color: "var(--rose)" }}>{b.status === "final" && isSale(b) && due(b) > 0 ? rupees(due(b)) : ""}</td>
+            <td className="r mono" style={{ color: "var(--rose)" }}>{b.status === "final" && isSale(b) && balanceDue(b) > 0 ? rupees(balanceDue(b)) : ""}</td>
             <td><span className={"pill " + (b.status === "void" ? "bad" : b.status === "hold" ? "warn" : b.status === "final" ? "ok" : "")}>{statusText(b)}</span></td>
           </tr>))}
           {!list.length && <tr><td colSpan={8} className="empty">No bills in this range.</td></tr>}
@@ -203,18 +209,28 @@ function BillView({ id }: { id: string }) {
   const [payRecipient, setPayRecipient] = useState("");
   const [split, setSplit] = useState(false);
   const [ret, setRet] = useState(false);
+  const [discount, setDiscount] = useState(false);
   const [conv, setConv] = useState(false);
   useEffect(() => { getShop().then(setShop); }, []);
   const openP = usePrivate();
   if (!b) return <div className="card pad">Loading…</div>;
   if (!inStore(b) || !visibleBill(b, openP)) return <div className="card empty"><b>Not available</b>This bill can't be opened here.</div>;
-  const d = isSale(b) ? due(b) : 0;
+  const d = isSale(b) ? due(b) - outstandingDiscountCredit(related.filter(x => inStore(x))) : 0;
   const boss = can(me, "void");
   const cns = related.filter(x => x.status === "final" && (openP || !isEstimate(x)));
   const addPayment = async (mode: Payment["mode"]) => {
     const amt = toPaise(payAmt); if (!amt) return toast("Enter the amount received first", true);
-    await put("bills", { ...b, payments: [...b.payments, { mode, amount: amt, ...(mode === "upi" && payRecipient.trim() ? { recipient: payRecipient.trim() } : {}), ref: "Received " + new Date().toLocaleDateString("en-IN"), at: new Date().toISOString() }], paid: b.paid + amt });
-    setPayAmt(""); setPayRecipient(""); toast("Payment recorded");
+    try {
+      await db.transaction("rw", db.bills, db.outbox, async () => {
+        const current = await db.bills.get(id);
+        if (!current || current.deleted || !inStore(current) || current.status !== "final" || !isSale(current)) throw new Error("Bill is no longer available");
+        const credits = await db.bills.where("return_of").equals(id).filter(x => inStore(x)).toArray();
+        const discountCredit = outstandingDiscountCredit(credits);
+        if (discountCredit && amt > due(current) - discountCredit) throw new Error("Payment exceeds the balance after the discount");
+        await put("bills", { ...current, payments: [...current.payments, { mode, amount: amt, ...(mode === "upi" && payRecipient.trim() ? { recipient: payRecipient.trim() } : {}), ref: "Received " + new Date().toLocaleDateString("en-IN"), at: new Date().toISOString() }], paid: current.paid + amt });
+      });
+      setPayAmt(""); setPayRecipient(""); toast("Payment recorded");
+    } catch (error) { toast(error instanceof Error ? error.message : "Could not record payment", true); }
   };
   return (
     <div>
@@ -245,6 +261,7 @@ function BillView({ id }: { id: string }) {
                 catch (e: any) { toast(e.message || "Could not make the GST invoice", true); }
               }}>Convert to GST invoice</button>}
               {b.bill_type === "challan" && mergeable(b) && <button className="btn p" onClick={() => setConv(true)}>Convert challan to invoice</button>}
+              {canCreditDiscount(b) && can(me, "billing.returns") && <button className="btn" onClick={() => setDiscount(true)}>Discount after printing</button>}
               {returnableBill(b) && can(me, "billing.returns") && <button className="btn" onClick={() => setRet(true)}>Sales return (credit note)</button>}
               {splittable(b) && b.items.length > 1 && can(me, "billing.merge") && <button className="btn" onClick={() => setSplit(true)}>Split — move lines to a new bill</button>}
               {b.status === "final" && (boss ? <DeleteButton className="btn bad" onDelete={async () => {
@@ -258,7 +275,7 @@ function BillView({ id }: { id: string }) {
               {b.merged_into && <a className="btn sm" href={"#/bills/" + b.merged_into}>Open {b.merged_into_no || "invoice"} (merged into)</a>}
               {b.return_of && <a className="btn sm" href={"#/bills/" + b.return_of}>Open {b.return_of_no || "original bill"}</a>}
               {sources.filter(s => openP || !isEstimate(s)).map(s => <a key={s.id} className="btn sm" href={"#/bills/" + s.id}>Made from {s.no || "held order"}</a>)}
-              {cns.map(c => <a key={c.id} className="btn sm" href={"#/bills/" + c.id}>Credit note {c.no} · −{rupees(c.net)}</a>)}
+              {cns.map(c => <a key={c.id} className="btn sm" href={"#/bills/" + c.id}>{isDiscountCredit(c) ? "Discount credit note" : "Credit note"} {c.no} · −{rupees(c.net)}</a>)}
               {b.void_reason && <div className="note bad sm">Cancelled: {b.void_reason}</div>}
             </div></div>
           {(b.photo_id || b.photo_url) && <div className="card pad"><b className="sm">Parcel photo</b><div style={{ marginTop: 8 }}><Thumb photo_id={b.photo_id} url={b.photo_url} size={200} /></div></div>}
@@ -268,10 +285,41 @@ function BillView({ id }: { id: string }) {
       {bags && <BagLabels bill={b} onClose={() => setBags(false)} />}
       {printing && <PrintBill b={b} shop={shop} format={printing} onDone={() => setPrinting(null)} />}
       {split && <SplitDialog b={b} shop={shop} onClose={() => setSplit(false)} />}
+      {discount && <RetailDiscountDialog b={b} shop={shop} onClose={() => setDiscount(false)} />}
       {ret && <ReturnDialog b={b} cns={related} shop={shop} onClose={() => setRet(false)} />}
       {conv && <MergeDialog sources={[b]} onClose={() => setConv(false)} onDone={x => { setConv(false); go("bills/" + x.id); }} />}
     </div>
   );
+}
+
+function RetailDiscountDialog({ b, shop, onClose }: { b: Bill; shop: Shop; onClose: () => void }) {
+  const { me } = useApp();
+  const [amount, setAmount] = useState("");
+  const [reason, setReason] = useState("");
+  const [refund, setRefund] = useState<"" | "cash" | "upi" | "bank" | "card">("");
+  const [busy, setBusy] = useState(false);
+  return <Modal title="Discount after printing" onClose={onClose}>
+    <form className="stack" onSubmit={async e => {
+      e.preventDefault();
+      if (busy) return;
+      setBusy(true);
+      try {
+        const note = await saveRetailDiscount(b.id, toPaise(amount), reason, shop, me?.id || "", refund || undefined);
+        onClose();
+        go("bills/" + note.id);
+      } catch (error) { toast(error instanceof Error ? error.message : "Could not save credit note", true); }
+      finally { setBusy(false); }
+    }}>
+      <div className="sm">Issue a commercial credit note against {b.no}. The original invoice, GST and stock movements stay as recorded. Select a refund method to record money already returned to the customer.</div>
+      <label className="f">Discount ₹<input autoFocus required className="in" inputMode="decimal" pattern="[0-9]+([.][0-9]{1,2})?" value={amount} onChange={e => setAmount(e.target.value)} /></label>
+      <label className="f">Reason<input required className="in" value={reason} onChange={e => setReason(e.target.value)} /></label>
+      <label className="f">Apply discount as<select className="in" value={refund} onChange={e => setRefund(e.target.value as typeof refund)}>
+        <option value="">{b.party_id ? "Credit to customer account" : "Choose refund method"}</option>
+        <option value="cash">Cash refund</option><option value="upi">UPI refund</option><option value="bank">Bank refund</option><option value="card">Card refund</option>
+      </select></label>
+      <button className="btn p" disabled={busy || (!b.party_id && !refund)}>{busy ? "Saving…" : "Save credit note"}</button>
+    </form>
+  </Modal>;
 }
 
 /* Split: tick lines → they move to a new bill for the same customer. */

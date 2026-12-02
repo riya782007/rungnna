@@ -1,5 +1,5 @@
 import type { Bill } from "./db";
-import { due, docName, taxSummary, type Shop } from "./billing";
+import { due, docName, isDiscountCredit, taxSummary, type Shop } from "./billing";
 import { placeCode, GST_STATES } from "./states";
 import { documentAmount, documentDiscount } from "./estimate-display";
 import { billNarration } from "./payment-narration";
@@ -48,7 +48,7 @@ export function receiptLines(b: Bill, shop: Shop, width = 48): Line[] {
   const money = b.bill_type !== "challan" && b.bill_type !== "return";
   const estimate = b.bill_type === "estimate";
   const notExecuted = b.bill_type === "estimate" || (b.bill_type !== "return" && !b.no);
-  const taxDoc = b.bill_type === "gst" || (b.bill_type === "return" && b.src_type === "gst");
+  const taxDoc = b.bill_type === "gst" || (b.bill_type === "return" && b.src_type === "gst" && !isDiscountCredit(b));
   const full = shop.bill_lines === "full";
   const initials = (shop.name || "").split(/\s+/).filter(w => /^[A-Za-z]/.test(w) && !/^(and|co\.?|company|pvt\.?|ltd\.?|private|limited)$/i.test(w)).slice(0, 3).map(w => w[0]).join("").toUpperCase() || shop.name;
 

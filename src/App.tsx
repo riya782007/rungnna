@@ -1,4 +1,3 @@
-import { usePrivate, isHidden, hideEstimates, showEstimates, unlock } from "./lib/privacy";
 import { waitingWa, markWaSent, type WaJob } from "./lib/waRelay";
 import { shareBill, getShop } from "./lib/billing";
 import { lazy, Suspense, useEffect, useState, Component, type ReactNode } from "react";
@@ -104,24 +103,6 @@ function Status() {
   return <a href="#/settings" className="status"><i className={"dot " + s.cls} />{s.txt}{s.pending ? ` · ${s.pending}` : ""}</a>;
 }
 
-/* Close every estimate on this screen at once (Ctrl+Q), and open them again with a PIN or the estimate code. */
-function EstimateLock() {
-  const { me } = useApp();
-  const open = usePrivate();
-  const [hid, setHid] = useState(isHidden());
-  useEffect(() => { setHid(isHidden()); }, [open]);
-  /* Owner, 16 Nov (photo): the words "Hide estimates" on the counter screen tell every customer there are estimates,
-     and the button pushed the sync status off the edge. A small plain lock icon now; Ctrl+Q does the same. */
-  if (open) return <button className="iconbtn" aria-label="Lock" title="Lock (Ctrl+Q)" onClick={() => { hideEstimates(); toast("Locked"); }}><Icon n="lock" size={16} /></button>;
-  if (!hid || !me || !(me.role === "owner" || can(me, "estimates.open"))) return null;
-  return <button className="iconbtn" aria-label="Unlock" title="Unlock" onClick={async () => {
-    const code = await askText("Your PIN or the estimate code", "", { secret: true }); if (!code) return;
-    if (me.pin && code === me.pin) { showEstimates(); return; }
-    if (await unlock(code)) { showEstimates(); return; }
-    toast("Not the PIN or the code", true);
-  }}><Icon n="unlock" size={16} /></button>;
-}
-
 function Loading() { return <div className="stack"><div className="skel" style={{ height: 40, width: 220 }} /><div className="skel" style={{ height: 180 }} /><div className="skel" style={{ height: 120 }} /></div>; }
 
 function Shell() {
@@ -182,7 +163,7 @@ function Shell() {
   }, [me?.id, me?.role, me?.role_id], 0);
 
   if (!ready) return null;
-  if (!me) return <WhoAreYou />;
+  if (!me) return <><InstallBanner /><WhoAreYou /></>;
 
   const ok = (r: string) => routeOk(me, r);
   const openMaster = async () => {
@@ -278,14 +259,13 @@ function Shell() {
           <span className="brandm"><span className="mark">R</span>{cur.label === "Home" ? "Rungnna" : t(cur.label)}</span>
           <span className="grow" />
           {companies.length > 1 && <select aria-label="Company" className="in mobile-store" value={store} onChange={e => void switchStore(e.target.value)}>{companies.map(s => <option key={s.id} value={s.id}>{s.code}</option>)}</select>}
-          <EstimateLock />
           {canSearch && <button className="iconbtn" aria-label="Search" onClick={() => setPal(true)}><Icon n="search" size={18} /></button>}
           <button className="avatar" onClick={() => go("settings")} aria-label="Me">{me.name.slice(0, 1).toUpperCase()}</button>
         </div>
         {tabs && tabs.length > 1 && (
           <div className={"subnav" + (scrolled ? " scrolled" : "")}>
             <nav className="tabs">{tabs.map(([k, label]) => <a key={k} href={"#/" + k} className={tabOn(k) ? "on" : ""} ref={el => { if (el && tabOn(k)) el.scrollIntoView({ block: "nearest", inline: "center" }); }}>{t(label)}</a>)}</nav>
-            <span className="grow" /><EstimateLock /><Status />
+            <span className="grow" /><Status />
           </div>)}
         <main className={"page" + (route === "bill" ? " wide" : "")}>
           <Guard key={store + route + (args[0] || "")}>

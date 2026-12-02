@@ -1,5 +1,5 @@
 import { db, put, uid, now, deviceId, type Bill, type BillLine, type BillType, type Movement, type Payment } from "./db";
-import { totals, fixLine, finalize, newBill, bumpStock, isSale, isChallan, type Shop } from "./billing";
+import { totals, fixLine, finalize, newBill, bumpStock, isDiscountCredit, isSale, isChallan, type Shop } from "./billing";
 import { setTagsSold } from "./rfid";
 import { inStore, requirePerm } from "./scope";
 import { assertStoreRow } from "./stores";
@@ -184,6 +184,10 @@ export async function saveReturn(cn0: Bill, bill: Bill, shop: Shop, refund?: { m
   for (const l of cn0.items) if (!l.src_line || l.qty > (left.get(l.src_line) || 0)) throw new Error(`Only ${left.get(l.src_line || "") || 0} of ${l.item || l.style} can still be returned`);
   const cn: Bill = refund && refund.amount > 0 ? { ...cn0, payments: [{ ...refund, ref: "Refund", at: now() }] } : cn0;
   return finalize(cn, shop.state, bill.party_name, async saved => {
+    const credits = await db.bills.where("return_of").equals(bill.id).filter(c => !c.deleted && c.status === "final" && c.id !== saved.id).toArray();
+    if (credits.some(isDiscountCredit) && saved.net > bill.net - credits.reduce((sum, c) => sum + c.net, 0)) {
+      throw new Error("This return would exceed the amount left after the discount credit note");
+    }
     // the pieces may have left on this bill, on the bills it was merged from, or on the estimate it was converted from
     const refs = [bill.id, ...(bill.merged_from || []), ...(bill.converted_from ? [bill.converted_from] : [])];
     const outs = await db.movements.where("ref_bill").anyOf(refs).filter(m => m.kind === "sale" && !m.deleted).toArray();

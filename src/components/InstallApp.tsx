@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { WEB_ORIGIN } from "../lib/platform";
 
 /* Owner, 20 Nov (voice): "on the phone the app has to be opened from the inbox every time — there is no icon on the
    home screen to tap", and the downloaded app would not install on the second phone and computer. The website itself
@@ -34,7 +35,7 @@ export function useInstall() {
 }
 
 const HOW: Record<Exclude<Where, "installed" | "prompt">, string> = {
-  inapp: "This page is open inside WhatsApp, so it can't be put on the home screen. Tap ⋮ (top right) › Open in Chrome, then press Install there.",
+  inapp: "This page is open inside WhatsApp, so it can't be put on the home screen. Tap ⋮ › Open in Chrome, or copy the link into Chrome. In Chrome, choose Install app or Add to Home screen.",
   ios: "In Safari: tap the Share button (□↑) › Add to Home Screen › Add. The Rungnna icon then opens the app straight away.",
   android: "In Chrome: tap ⋮ (top right) › Add to Home screen (or Install app) › Install. The Rungnna icon then opens the app straight away.",
   desktop: "In Chrome or Edge: click the install icon at the right end of the address bar (or ⋮ › Install Rungnna). It then opens from the Start menu / desktop like any program.",
@@ -43,11 +44,18 @@ const HOW: Record<Exclude<Where, "installed" | "prompt">, string> = {
 /** Settings card, and the hint everyone can find again. */
 export function InstallCard() {
   const { where, install } = useInstall();
-  if (where === "installed") return null;
-  return <div className="card"><header><h3>Put Rungnna on this {/Android|iPhone|iPad/i.test(navigator.userAgent) ? "phone's home screen" : "computer"}</h3></header>
+  const [linkStatus, setLinkStatus] = useState("");
+  return <div className="card"><header><h3>{where === "installed" ? "Install Rungnna on another phone" : "Install Rungnna"}</h3></header>
     <div className="pad stack">
-      <div className="xs mut">No file to download: the app installs from this page, gets its own icon, opens full screen and updates by itself. Works without internet once opened.</div>
-      {where === "prompt" ? <div><button className="btn p" onClick={() => void install()}>Install Rungnna</button></div> : <div className="note sm">{HOW[where]}</div>}
+      {where === "installed" ? <div className="xs mut">Share the link. On Android, open it in Chrome and choose Install app or Add to Home screen.</div> : <>
+        <div className="xs mut">Install from this page for a home-screen icon and offline access after the first load.</div>
+        {where === "prompt" ? <div><button className="btn p" onClick={() => void install()}>Install Rungnna</button></div> : <div className="note sm">{HOW[where]}</div>}
+      </>}
+      <button className="btn sm" onClick={async () => {
+        try { await navigator.clipboard.writeText(WEB_ORIGIN); setLinkStatus("Install link copied."); }
+        catch { setLinkStatus(WEB_ORIGIN); }
+      }}>Copy phone install link</button>
+      {linkStatus && <div className="xs" role="status">{linkStatus}</div>}
     </div></div>;
 }
 

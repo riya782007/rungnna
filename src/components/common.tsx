@@ -150,9 +150,11 @@ export function DeadToggle({ value, onChange }: { value: string; onChange: (v: s
         owner drags the raw in, pastes the prompt and generates the image, then
      4. lets the owner upload that finished professional image to REPLACE the raw.
 --------------------------------------------------------------------------- */
-export function ImageAssist({ product, onPhoto }: {
+export function ImageAssist({ product, onPhoto, disabled, onBusyChange }: {
   product: Pick<Product, "item" | "category" | "style" | "color" | "photo_id" | "photo_url">;
   onPhoto: (photo_id: string | undefined) => void;
+  disabled?: boolean;
+  onBusyChange?: (busy: boolean) => void;
 }) {
   const [open, setOpen] = useState(false);
   return (
@@ -160,8 +162,8 @@ export function ImageAssist({ product, onPhoto }: {
       <div className="row">
         <Thumb photo_id={product.photo_id} url={product.photo_url} text={product.item} size={72} />
         <div className="stack" style={{ gap: 6 }}>
-          <PhotoButton value={product.photo_id} onChange={onPhoto} label="Raw photo" />
-          <button type="button" className="btn sm" disabled={!(product.photo_id || product.photo_url)} onClick={() => setOpen(true)}>
+          <PhotoButton value={product.photo_id} onChange={onPhoto} label="Raw photo" disabled={disabled} onBusyChange={onBusyChange} />
+          <button type="button" className="btn sm" disabled={disabled || !(product.photo_id || product.photo_url)} onClick={() => setOpen(true)}>
             <Icon n="ask" size={15} /> Create pro image (Google Flow)
           </button>
         </div>
