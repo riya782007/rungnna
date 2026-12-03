@@ -132,12 +132,13 @@ export default function Settings({ tab: tabArg }: { tab?: string } = {}) {
             <div className="set-intro">The common entry code opens the sign-in screen on every counter. Each person then uses their own PIN or role passcode; the entry code does not grant owner access.</div>
             <OpenCodeSetting />
           </div></div>}
+        {boss && <PeopleCloudNote />}
         {boss && <div className="card"><header><h3>People</h3><span className="grow" /><a className="btn sm" href="#/roles">Roles &amp; permissions</a></header>
           <div className="list" style={{ border: 0, borderRadius: 0, boxShadow: "none" }}>
             {staff.filter(s => !s.deleted && !isRoleLogin(s)).map(s => (
               <div key={s.id} className="li person-row">
                 <div className="person-info"><div className="person-name"><b>{s.name}</b>{me?.id === s.id && <span className="pill ok">you</span>}{!s.active && <span className="pill warn">disabled</span>}</div>
-                  <div className="xs mut">{s.role === "owner" ? "owner · everything" : Array.isArray(s.perms) ? `own ticks · ${s.perms.length} allowed` : roleName(s) + (s.role_id ? "" : " · " + ROLE_NOTE[s.role])}{s.pin ? " · PIN set" : " · no PIN yet"}</div></div>
+                  <div className="xs mut">{s.role === "owner" ? "owner · everything" : Array.isArray(s.perms) ? `own ticks · ${s.perms.length} allowed` : roleName(s) + (s.role_id ? "" : " · " + ROLE_NOTE[s.role])}{s.pin ? " · PIN set" : " · no PIN yet"}</div><PersonCloudState id={s.id} /></div>
                 <div className="person-actions">
                 {s.role !== "owner" && s.id !== me?.id && <button className="btn sm" aria-expanded={open === s.id} onClick={() => setOpen(open === s.id ? "" : s.id)}>{open === s.id ? "Done" : "Permissions"}</button>}
                 {(s.role !== "owner" || me?.role === "owner") && <button className="btn sm" onClick={async () => {
@@ -820,6 +821,29 @@ function PrivateCard() {
 }
 
 /* Changes the cloud refused (kept safely on this device and retried every sync). Shown so nothing fails silently. */
+/* Owner, 3 Dec (voice): a new PIN or role "does not update" on the other computers. "PIN saved" only ever meant
+   saved on this device; each person now says whether their latest change has reached the cloud, and why not. */
+function PersonCloudState({ id }: { id: string }) {
+  const row = useLiveQuery(() => db.outbox.where("table").equals("staff").filter(o => o.row_id === id).last(), [id]);
+  if (!row) return null;
+  return row.last_error
+    ? <div className="xs" style={{ color: "var(--rose)" }} title={row.last_error}>Not in the cloud yet — other computers and phones still have the old PIN / role. {row.last_error}</div>
+    : <div className="xs mut">Sending to the cloud…</div>;
+}
+function PeopleCloudNote() {
+  const [sync, setSync] = useState<SyncState>();
+  useEffect(() => onSync(setSync) as any, []);
+  const stuck = useLiveQuery(() => db.outbox.where("table").equals("staff").filter(o => !!o.last_error).count(), [], 0);
+  if (!stuck && sync?.error !== ENTRY_CODE_NEEDED) return null;
+  return <div className="card"><div className="pad stack">
+    <div className="note bad">{sync?.error === ENTRY_CODE_NEEDED ? "This computer is not connected to the shop's cloud, so a PIN or role changed here stays only here." : `${stuck} change${stuck > 1 ? "s" : ""} to people did not reach the cloud, so other computers and phones still use the old PIN / role.`}</div>
+    {sync?.error === ENTRY_CODE_NEEDED && <button className="btn p" onClick={() => enterShopCode(q => askText(q, "", { secret: true }))
+      .then(ok => { if (ok) toast("Entry code checked — sending the changes now"); })
+      .catch((x: any) => toast(x?.message || "Could not check the code", true))}>Type entry code</button>}
+    <a className="btn sm" href="#/settings/backup">See the cloud backup card</a>
+  </div></div>;
+}
+
 function StuckChanges() {
   const rows = useLiveQuery(() => db.outbox.filter(o => !!o.last_error).limit(20).toArray(), [], []);
   if (!rows.length) return null;

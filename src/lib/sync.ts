@@ -470,6 +470,23 @@ export async function joinCompany(code: string, ms = 8000): Promise<CloudEntry |
   try { return await Promise.race([work, late]); } finally { clearTimeout(timer); }
 }
 
+/* Owner, 3 Dec (voice, "said many days ago"): in People & Safety a new PIN or role "does not update". A device that
+   had passed the entry code kept believing it was connected after the cloud stopped counting it as the shop's
+   (its unnamed sign-in was replaced, or its company link was cleared): the cloud then refused everything it sent
+   and sent it nothing back, without one error that said why — "Sync problem · 21", while a PIN changed there
+   stayed on that one device. The cloud is asked now and then whether this device is still the shop's; when it
+   says no, the entry code is asked for again, and everything waiting is sent once it is typed. */
+let memberCheck = { user: "", at: 0 };
+async function stillMember(c: SupabaseClient, user: string): Promise<boolean> {
+  const refused = await db.outbox.filter(o => !!o.last_error).count();
+  if (memberCheck.user === user && Date.now() - memberCheck.at < (refused ? 60_000 : 300_000)) return true;
+  const { data, error } = await c.rpc("rj_member");
+  if (error) return true;   // an older cloud without the check: carry on as before
+  if (data === false) { memberCheck = { user: "", at: 0 }; return false; }
+  memberCheck = { user, at: Date.now() };
+  return true;
+}
+
 async function runSync() {
   if (pendingCode) await joinCompany(pendingCode).catch(() => undefined);
   if (refetch) { refetch = false; await restartCompanyTables(); }
@@ -486,6 +503,10 @@ async function runSync() {
     if (!data.session) { emit({ status: "idle", error: "Sign in to sync", user: undefined }); return; }
     // an unnamed shop device gets the shop's data only after the cloud has checked its entry code (10 Nov)
     if (data.session.user.is_anonymous && !await getSetting<CloudEntry | null>("company_binding", null)) {
+      emit({ status: "error", error: ENTRY_CODE_NEEDED, user: deviceLabel(data.session.user) }); return;
+    }
+    if (data.session.user.is_anonymous && !await stillMember(c, data.session.user.id)) {
+      await setSetting("company_binding", null);
       emit({ status: "error", error: ENTRY_CODE_NEEDED, user: deviceLabel(data.session.user) }); return;
     }
     emit({ status: "syncing", error: undefined, user: deviceLabel(data.session.user) });
