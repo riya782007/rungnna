@@ -3,7 +3,9 @@ import { SalesSummaryButton } from "../components/SalesSummary";
 import { customerProfit, type CustomerProfit } from "../lib/customerProfit";
 import { can } from "../lib/roles";
 import { vcards, saveContacts } from "../lib/vcard";
-import { askText } from "../components/AskHost";
+import { askText, askChoice } from "../components/AskHost";
+import { parseVcf, planContactImport } from "../lib/vcard-import";
+import { loadPins, placeOfPin } from "../lib/pincode";
 import { stateCode, GST_STATES } from "../lib/states";
 import { inStore, storeStock, currentStore, MAIN_STORE } from "../lib/stores";
 import { useEffect, useMemo, useState } from "react";
@@ -64,6 +66,26 @@ function PartyList() {
           if (r === "downloaded") toast(`${count} contacts saved as a file. Phone: open the file and choose Contacts. Computer: contacts.google.com → Import → this file.`);
           else if (r === "shared") toast(`${count} contacts sent — choose Contacts to add them`);
         }}>Save to phone contacts</button>}
+        {can(me, "customers.manage") && <label className="btn" title="Bring the phone's contacts (name, mobile, address, PIN code) into Customers, for the map and tour">
+          Add from phone contacts
+          <input type="file" accept=".vcf,text/vcard,text/x-vcard" hidden onChange={async e => {
+            const f = e.target.files?.[0]; e.target.value = ""; if (!f) return;
+            try {
+              const contacts = parseVcf(await f.text());
+              if (!contacts.length) return toast("No contacts in this file. Export the contacts as a .vcf (vCard) file and choose that.", true);
+              const all = await db.parties.filter(p => !p.deleted).toArray();
+              const plan = planContactImport(contacts, all, newParty);
+              const pins = await loadPins().catch(() => null);
+              const place = (pin: string) => pins && /^\d{6}$/.test(pin) ? placeOfPin(pins, pin) : undefined;
+              const lines = [`${contacts.length} contacts in the file:`, `• ${plan.add.length} new customers`, `• ${plan.fill.length} customers already here get their missing address / PIN`, `• ${plan.same} already here, nothing new`, `• ${plan.skipped} without an Indian mobile number are left out`];
+              if (!plan.add.length && !plan.fill.length) return toast(lines.join("  "));
+              if (await askChoice(lines.join("\n") + "\n\nNothing already typed in Customers is changed.", ["Add them", "Cancel"]) !== "Add them") return;
+              for (const p of plan.add) { const pl = place(p.pin); if (pl) { p.city ||= pl.district.toUpperCase(); p.state ||= pl.state; } await put("parties", p); }
+              for (const { party, patch } of plan.fill) { const pl = place(patch.pin || party.pin); if (pl) { if (!party.city && !patch.city) patch.city = pl.district.toUpperCase(); if (!party.state && !patch.state) patch.state = pl.state; } await put("parties", { ...party, ...patch }); }
+              toast(`${plan.add.length} customers added, ${plan.fill.length} got address / PIN. Map & tour places them by PIN code.`);
+            } catch (x: any) { toast(x?.message || "Could not read the contacts file", true); }
+          }} />
+        </label>}
       </Head>
       <div className="row" style={{ marginBottom: 12, flexWrap: "nowrap" }}>
         <div className="wedge grow"><Icon n="search" size={18} /><input placeholder="Name, mobile or city" value={q} onChange={e => setQ(e.target.value)} /></div>

@@ -63,16 +63,21 @@ export async function saveGeo(partyId: string, g: Omit<Geo, "at">) {
 
 /** Look up a PIN code (or city) on OpenStreetMap. One request a second, as their rules ask. */
 let last = 0;
+/* 3 Dec: a whole phone book comes in at once now (vcard-import.ts), and many customers share a PIN code — each
+   PIN or city is asked once, so 300 customers in 40 PIN codes take 40 seconds, not 5 minutes. */
+const found = new Map<string, Omit<Geo, "at"> | null>();
 export async function lookup(p: Pick<Party, "pin" | "city" | "state">): Promise<Omit<Geo, "at"> | null> {
-  const wait = last + 1100 - Date.now(); if (wait > 0) await new Promise(r => setTimeout(r, wait));
-  last = Date.now();
   const q = /^\d{6}$/.test(p.pin || "") ? `postalcode=${p.pin}&country=India` : p.city ? `q=${encodeURIComponent([p.city, p.state, "India"].filter(Boolean).join(", "))}` : "";
   if (!q) return null;
+  if (found.has(q)) return found.get(q)!;
+  const wait = last + 1100 - Date.now(); if (wait > 0) await new Promise(r => setTimeout(r, wait));
+  last = Date.now();
   try {
     const r = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&${q}`, { headers: { Accept: "application/json" } });
     const j = await r.json();
-    if (!j?.[0]) return null;
-    return { lat: +j[0].lat, lng: +j[0].lon, src: /^\d{6}$/.test(p.pin || "") ? "pin" : "city" };
+    const g = j?.[0] ? { lat: +j[0].lat, lng: +j[0].lon, src: (/^\d{6}$/.test(p.pin || "") ? "pin" : "city") as Geo["src"] } : null;
+    found.set(q, g);
+    return g;
   } catch { return null; }
 }
 

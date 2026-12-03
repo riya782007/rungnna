@@ -23,7 +23,7 @@ export function AskHost() {
   const close = (r: string | null) => { ask.done(r); setAsk(null); };
   return <div className="ask-back" role="dialog" aria-modal="true" aria-label={ask.message} onKeyDown={e => { if (e.key === "Escape") close(null); }}>
     <form className="card pad stack ask-box" onSubmit={e => { e.preventDefault(); close(v); }}>
-      {ask.choices ? <><b className="sm">{ask.message}</b>
+      {ask.choices ? <><b className="sm" style={{ whiteSpace: "pre-line" }}>{ask.message}</b>
         <div className="stack" style={{ gap: 6 }}>{ask.choices.map(c => <button key={c} type="button" className="btn" style={{ justifyContent: "flex-start" }} onClick={() => close(c)}>{c}</button>)}</div></>
       : <label className="f"><b className="sm">{ask.message}</b>
         <input ref={input} className={"in" + (ask.numeric ? " mono" : "")} type={ask.secret ? "password" : "text"} inputMode={ask.numeric ? "numeric" : undefined}
