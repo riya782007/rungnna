@@ -853,8 +853,20 @@ function StuckChanges() {
 
 /** Every item name in the shop, matched to the old software's items (owner, 23 Oct). */
 function AllOldCodes() {
-  const names = useLiveQuery(async () => [...new Set((await db.products.filter(p => !p.deleted).toArray()).map(p => p.item))], [], [] as string[]);
-  return <div className="card"><div className="pad stack"><OldCodesCard names={names} title="Old software item for each name" /></div></div>;
+  const [opened, setOpened] = useState(false);
+  return <details className="card pad" onToggle={e => { if (e.currentTarget.open) setOpened(true); }}>
+    <summary className="b">Old software item codes</summary>
+    {opened && <OldCodeMappings />}
+  </details>;
+}
+
+function OldCodeMappings() {
+  const names = useLiveQuery(async () => {
+    const active = new Set<string>();
+    await db.products.each(p => { if (!p.deleted && p.item) active.add(p.item); });
+    return [...active];
+  }, [], [] as string[]);
+  return <OldCodesCard names={names} title="Old software item for each name" />;
 }
 
 /** Owner, 23 Oct: the code staff type to open Reports, Bills, Activity and Products (777 until changed). */

@@ -6,7 +6,9 @@ import { useLiveQuery } from "dexie-react-hooks";
 import { db, type Location, type Product } from "../lib/db";
 import { photoSrc, savePhoto } from "../lib/image";
 import { Icon } from "./Icon";
+import { toast } from "../lib/app";
 import { inStore } from "../lib/scope";
+const CropPhoto = lazy(() => import("./CropPhoto"));
 const CustomerCamera = lazy(() => import("./CustomerCamera"));
 
 export { LOC_PREFIX } from "../lib/rackLabel";
@@ -151,18 +153,20 @@ export function DeadToggle({ value, onChange }: { value: string; onChange: (v: s
      4. lets the owner upload that finished professional image to REPLACE the raw.
 --------------------------------------------------------------------------- */
 export function ImageAssist({ product, onPhoto, disabled, onBusyChange }: {
-  product: Pick<Product, "item" | "category" | "style" | "color" | "photo_id" | "photo_url">;
+  product: Pick<Product, "item" | "category" | "style" | "color" | "photo_id" | "photo_url"> & { notes?: string };
   onPhoto: (photo_id: string | undefined) => void;
   disabled?: boolean;
   onBusyChange?: (busy: boolean) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [crop, setCrop] = useState(false);
   return (
     <div className="stack" style={{ gap: 8 }}>
       <div className="row">
         <Thumb photo_id={product.photo_id} url={product.photo_url} text={product.item} size={72} />
         <div className="stack" style={{ gap: 6 }}>
           <PhotoButton value={product.photo_id} onChange={onPhoto} label="Raw photo" disabled={disabled} onBusyChange={onBusyChange} />
+          {!!(product.photo_id || product.photo_url) && <button type="button" className="btn sm" disabled={disabled} onClick={() => setCrop(true)}>Crop photo</button>}
           <button type="button" className="btn sm" disabled={disabled || !(product.photo_id || product.photo_url)} onClick={() => setOpen(true)}>
             <Icon n="ask" size={15} /> Create pro image (Google Flow)
           </button>
@@ -170,23 +174,30 @@ export function ImageAssist({ product, onPhoto, disabled, onBusyChange }: {
       </div>
       <div className="xs mut">Shoot the piece as-is, then make a professional model shot in Google Flow and upload it back here.</div>
       {open && <FlowModal product={product} onClose={() => setOpen(false)} onUploaded={onPhoto} />}
+      {crop && <Suspense fallback={<span role="status">Opening crop…</span>}>
+        <CropPhoto photo_id={product.photo_id} photo_url={product.photo_url} onClose={() => setCrop(false)} onApply={onPhoto} />
+      </Suspense>}
     </div>
   );
 }
 
 function FlowModal({ product, onClose, onUploaded }: {
-  product: Pick<Product, "item" | "category" | "style" | "color" | "photo_id" | "photo_url">;
+  product: Pick<Product, "item" | "category" | "style" | "color" | "photo_id" | "photo_url"> & { notes?: string };
   onClose: () => void; onUploaded: (photo_id: string | undefined) => void;
 }) {
   const [prompt, setPrompt] = useState("");
-  const [keywords, setKeywords] = useState("");
+  const [keywords, setKeywords] = useState(product.notes || "");
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const upRef = useRef<HTMLInputElement>(null);
 
   async function rawBlob(): Promise<Blob | null> {
-    if (product.photo_id) return (await db.photos.get(product.photo_id))?.blob || null;
-    if (product.photo_url) return (await fetch(product.photo_url)).blob().catch(() => null);
+    const local = product.photo_id ? (await db.photos.get(product.photo_id))?.blob : undefined;
+    if (local) return local;
+    if (product.photo_url) {
+      try { const response = await fetch(product.photo_url); if (response.ok) return await response.blob(); }
+      catch { return null; }
+    }
     return null;
   }
 
@@ -194,7 +205,7 @@ function FlowModal({ product, onClose, onUploaded }: {
     setBusy(true);
     try {
       const { shotPromptForProduct } = await import("../lib/imagePrompt");
-      const base = shotPromptForProduct(product as any, keywords.trim() || undefined);
+      const base = shotPromptForProduct(product, keywords.trim() || undefined);
       let final = base;
       const blob = await rawBlob();
       if (blob) { const { refineShotPrompt } = await import("../lib/ai"); final = await refineShotPrompt(base, blob); }
@@ -203,15 +214,14 @@ function FlowModal({ product, onClose, onUploaded }: {
   }
 
   async function copyPrompt() {
-    const text = prompt || (await (async () => { await makePrompt(); return ""; })());
-    try { await navigator.clipboard.writeText(prompt || text); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { /* clipboard blocked */ }
+    try { await navigator.clipboard.writeText(prompt); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { /* clipboard blocked */ }
   }
 
   async function downloadRaw() {
-    const blob = await rawBlob(); if (!blob) return;
+    const blob = await rawBlob(); if (!blob) return toast("The raw photo is unavailable on this device", true);
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
     a.download = `${(product.style || product.item || "product").replace(/\W+/g, "-")}-raw.${blob.type.includes("png") ? "png" : "jpg"}`;
-    a.click();
+    a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   }
 
   return (
@@ -235,10 +245,12 @@ function FlowModal({ product, onClose, onUploaded }: {
           <a className="btn dk" href="https://labs.google/fx/tools/flow" target="_blank" rel="noopener noreferrer">Open Google Flow ↗</a>
           <input ref={upRef} type="file" accept="image/*" hidden onChange={async e => {
             const f = e.target.files?.[0]; e.target.value = ""; if (!f) return;
-            const id = await savePhoto(f); onUploaded(id);
-            onClose();
+            setBusy(true);
+            try { const id = await savePhoto(f); onUploaded(id); onClose(); }
+            catch (e: any) { toast(e.message || "Could not use the finished photo", true); }
+            finally { setBusy(false); }
           }} />
-          <button className="btn g" onClick={() => upRef.current?.click()}>Upload finished image</button>
+          <button className="btn g" disabled={busy} onClick={() => upRef.current?.click()}>Upload finished image</button>
         </div>
         <div className="xs mut">The finished image replaces the raw photo on this product. Google Flow opens in a new tab — your work here stays open.</div>
       </div>

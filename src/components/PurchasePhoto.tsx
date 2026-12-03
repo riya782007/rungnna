@@ -896,7 +896,7 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
       </div>
       <StickerQuickBar cfg={cfg} onChange={setCfg} />
       {showCarton && !!jobs.length
-        ? <CartonPrint purchase={saved} jobs={jobs} busy={printer.busy} autoSr={autoSr} onAutoDone={() => setAutoSr(undefined)} onFix={fixLine} onFixMany={fixLines} times={times} print={async q => { setError(""); await sendToPrinter(timesJobs(q), true); }} />
+        ? <CartonPrint purchase={saved} jobs={jobs} busy={printer.busy} autoSr={autoSr} onAutoDone={() => setAutoSr(undefined)} onFix={fixLine} onFixMany={fixLines} times={times} printReplacement={async q => { setError(""); await sendToPrinter(q, true); }} print={async q => { setError(""); await sendToPrinter(timesJobs(q), true); }} />
         : <>
           <div className="xs mut">Stays here until you close it. Printing again never adds stock again.</div>
           <div className="tw"><table className="pos-t"><thead><tr><th>Item</th><th>Style</th><th>Colour</th><th className="r">Qty</th><th className="r">Rate</th></tr></thead><tbody>

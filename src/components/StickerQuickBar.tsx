@@ -1,7 +1,7 @@
 import { useApp } from "../lib/app";
 import { can } from "../lib/roles";
 import { useState } from "react";
-import { getSetting, setSetting } from "../lib/db";
+import { db, getSetting, setSetting } from "../lib/db";
 import { DEFAULT_LABEL_DENSITY } from "../lib/label-darkness";
 import type { LabelCfg } from "../pages/Labels";
 import { labelOrder, PART_NAMES, type LabelPart } from "../lib/label-order";
@@ -24,10 +24,12 @@ const FIELDS: [keyof LabelCfg["show"], string][] = [
 
 /** Save a change to this computer's sticker settings (merged into what is saved, so nothing else changes). */
 export async function saveLabelPatch(base: LabelCfg, patch: Partial<LabelCfg>): Promise<LabelCfg> {
-  const saved = await getSetting<Partial<LabelCfg> | null>("label_cfg", null);
-  const next = { ...base, ...(saved || {}), ...patch, show: { ...base.show, ...(saved?.show || {}), ...(patch.show || {}) } } as LabelCfg;
-  await setSetting("label_cfg", next);
-  return next;
+  return db.transaction("rw", db.settings, async () => {
+    const saved = await getSetting<Partial<LabelCfg> | null>("label_cfg", null);
+    const next = { ...base, ...saved, ...patch, show: { ...base.show, ...saved?.show, ...patch.show } };
+    await setSetting("label_cfg", next);
+    return next;
+  });
 }
 
 export function StickerQuickBar({ cfg, onChange, onSettings }: { cfg: LabelCfg; onChange?: (c: LabelCfg) => void; onSettings?: () => void }) {

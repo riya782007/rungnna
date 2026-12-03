@@ -1,7 +1,7 @@
 import { DeleteButton } from "../components/DeleteButton";
 import { SelectAll } from "../components/SelectAll";
 import { confirmDelete } from "../lib/confirm-delete";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { usePrintJob } from "../lib/printing";
 import { lazy, Suspense } from "react";
 const PurchasePhoto = lazy(() => import("../components/PurchasePhoto"));
@@ -14,6 +14,7 @@ import { VERIFIED_ITEM_CODES, verifiedCodeFor } from "../lib/verified-labels";
 import { Head, DeadToggle, MoneyInput, ImageAssist } from "../components/common";
 import { unassignedRack } from "../lib/stock-adjustment";
 import { StickerQuickBar } from "../components/StickerQuickBar";
+import { ReplacementLabels } from "../components/ReplacementLabels";
 import { RackPicker } from "../components/RackPicker";
 import { SupplierNo } from "../components/SupplierNo";
 import { WedgeInput } from "../components/Scanner";
@@ -21,7 +22,7 @@ import { useApp, toast, go as navigate } from "../lib/app";
 import { entryReference, checkedEntryReference } from "../lib/entry-reference";
 import { can } from "../lib/roles";
 import { currentStore, inStore } from "../lib/scope";
-import { purchaseLabelJobs, productForLabel } from "../lib/purchase-labels";
+import { purchaseLabelJobs, productForLabel, type PurchaseLabelJob } from "../lib/purchase-labels";
 import { toPaise } from "../lib/format";
 import { getRule, priceFromCost, evenRate, type PricingRule } from "../lib/pricing";
 import { labelTSPL, rateMark } from "../lib/label-tspl";
@@ -111,7 +112,7 @@ export const DEFAULT_CFG: LabelCfg = {
   cur: "9",
 };
 
-export type Job = { p: Product; qtyOnLabel: number; copies: number; line?: number | string; labelIndex?: number; bag?: BagLabel; sourceQr?: string; blank?: boolean };   // line: see lib/purchase-labels; blank: a sticker left empty
+export type Job = PurchaseLabelJob;
 /* Owner, 25 Oct (photo + voice): on the 3-across roll one item's stickers ran on into the next item's row ("② ② ①").
    "If a blank has to be left, leave it blank": each new line starts on a fresh row; the rest of the row stays empty. */
 export function padLines<T extends { p: { id: string }; line?: number | string; blank?: boolean }>(list: T[], cols: number): T[] {
@@ -215,6 +216,7 @@ export default function Labels({ args }: { args: string[] }) {
   const [queueBusy, setQueueBusy] = useState(false);
   const [printError, setPrintError] = useState("");
   const [jobs, setJobs] = useState<Job[]>([]);
+  const [replacement, setReplacement] = useState<Job | null>(null);
   const [addStock, setAddStock] = useState(false);
   const [loc, setLoc] = useState("");
   const [placeLater, setPlaceLater] = useState(false);
@@ -309,14 +311,15 @@ export default function Labels({ args }: { args: string[] }) {
       ? { ...existing, rate: form.rate || existing.rate, tk: form.tk || existing.tk, pack, item_code: existing.item_code || item_code,
           // carry the new pricing / vendor / keying fields onto the matched product
           cost: form.cost || existing.cost, cost_code: form.cost_code || existing.cost_code, price_locked: form.price_locked ?? existing.price_locked,
-          model: form.model || existing.model, vendor_id: form.vendor_id || existing.vendor_id, vendor_name: form.vendor_name || existing.vendor_name, photo_id: form.photo_id || existing.photo_id }
+          notes: form.notes.trim() || existing.notes, material: form.material?.trim() || existing.material,
+          model: form.model || existing.model, vendor_id: form.vendor_id || existing.vendor_id, vendor_name: form.vendor_name || existing.vendor_name, ...(form.photo_id ? { photo_id: form.photo_id, photo_url: undefined } : {}) }
       : { ...form, pack, item_code, created_by: form.created_by || me?.id || "" };
     const saved = await saveProduct({ ...p, rate: evenRate(p.rate) });   // same even rate as the label it prints
     if (!saved.item.trim()) throw new Error("Enter the product name before printing labels");
     if (addStock) {
       const rack = await db.locations.get(placeLater ? await unassignedRack() : loc);
       if (!rack || rack.deleted || !inStore(rack) || rack.kind === "bucket") throw new Error("Choose a rack in this company");
-      await recordMovement({ product_id: saved.id, kind: "intake", qty: received * packet, from_loc: null, to_loc: rack.id, person_type: "employee", person_name: me?.name || "", by_staff: me?.id || "", note: "labelled at print" });
+      await recordMovement({ product_id: saved.id, kind: "intake", qty: received * packet, from_loc: null, to_loc: rack.id, person_type: saved.vendor_name ? "supplier" : "employee", person_name: saved.vendor_name || me?.name || "", photo_id: form.photo_id, by_staff: me?.id || "", note: "labelled at print" });
     }
     return saved;
     });
@@ -339,7 +342,7 @@ export default function Labels({ args }: { args: string[] }) {
     finally { queueLock.current = false; setQueueBusy(false); }
   };
 
-  useEffect(() => { setQueueSelection(new Set()); }, [jobs]);
+  useEffect(() => { setQueueSelection(new Set()); }, [args[0], args[1], jobs.length]);
   const removeJobs = async (indices: number[]) => {
     const snapshot = jobs, wanted = new Set(indices);
     if (await confirmDelete("Remove " + indices.length + " item(s) from the print queue?")) setJobs(latest => latest === snapshot ? latest.filter((_, index) => !wanted.has(index)) : latest);
@@ -348,6 +351,12 @@ export default function Labels({ args }: { args: string[] }) {
   const total = flat.length;
 
   const doPrint = () => { showStart(printer.start(flat)); };
+  const printQueue = async (queue: Job[]) => {
+    validateLabelPrint(cfg, queue);
+    const result = showStart(printer.start(expandJobs(queue)));
+    if (!result.started) throw new Error(result.message);
+  };
+  const selectedJobs = jobs.filter((_, index) => queueSelection.has(String(index)));
 
   /* Direct-to-TSC: TSPL straight to the printer, in the same stoppable batches. */
   const doPrintTSC = (prompt = true) => {
@@ -392,6 +401,8 @@ export default function Labels({ args }: { args: string[] }) {
             <header><h3 className="grow">Barcode print</h3><div className="row"><button className="btn p" disabled={queueBusy || printer.busy || photoBusy} onClick={() => addJob(true)}>Print barcode</button><button className="btn" disabled={queueBusy || printer.busy || photoBusy} onClick={() => addJob()}>Add to queue</button>{can(me, "purchases.photo") && <button className="btn" title="A whole supplier slip at once: each Enter on the last line adds the next line already filled in from the one above, then one button (Ctrl+Enter) prints every sticker" onClick={() => navigate("labels/bill/type")}>Many lines: type the bill</button>}</div></header>
             <div className="pad stack">
               <div id="label-photo" className="stack">
+                <label className="f">Product description<input className="in" value={form.notes} onChange={e => set("notes", e.target.value)} /></label>
+                <label className="f">Material<input className="in" value={form.material || ""} onChange={e => set("material", e.target.value)} placeholder="e.g. AD, kundan, brass" /></label>
                 <ImageAssist product={form} disabled={queueBusy || printer.busy} onBusyChange={setPhotoBusy} onPhoto={photo_id => setForm(current => current.id === form.id ? { ...current, photo_id, photo_url: undefined } : current)} />
                 <label className="row xs mut"><input type="checkbox" checked={askPhoto} onChange={e => { setAskPhoto(e.target.checked); setPhotoPrompt(false); void setSetting("label_ask_photo", e.target.checked); }} /> Ask for a photo before printing (otherwise Print goes straight to the printer)</label>
                 {photoPrompt && askPhoto && <div className="row" role="status"><span>{form.photo_id ? "Photo attached." : "Take a photo before printing?"}</span><button className="btn sm" disabled={photoBusy || queueBusy || printer.busy} onClick={() => void addJob(true, true)}>{form.photo_id ? "Print with photo" : "Print without photo"}</button></div>}
@@ -480,12 +491,14 @@ export default function Labels({ args }: { args: string[] }) {
           {jobs.length > 0 && (
             <div className="card">
               <header><h3>Print queue</h3><span className="pill">{total} labels</span><DeleteButton className="btn sm" style={{ marginLeft: "auto" }} disabled={printer.busy} onDelete={() => removeJobs(jobs.map((_, i) => i))}>Clear</DeleteButton></header>
-              <div className="pad stack" style={{ gap: 6 }}><div className="selection-bar"><SelectAll ids={jobs.map((_, i) => String(i))} selected={queueSelection} onChange={setQueueSelection} label="Select all queued items" /><DeleteButton className="btn sm bad" disabled={printer.busy || !queueSelection.size} onDelete={() => removeJobs(jobs.map((_, i) => i).filter(i => queueSelection.has(String(i))))}>Delete selected</DeleteButton></div>
+              <div className="pad stack" style={{ gap: 6 }}><div className="selection-bar"><SelectAll ids={jobs.map((_, i) => String(i))} selected={queueSelection} onChange={setQueueSelection} label="Select all queued items" /><button className="btn sm p" disabled={printer.busy || !selectedJobs.some(j => j.copies > 0)} onClick={() => void printQueue(selectedJobs.filter(j => j.copies > 0)).catch(error => toast(error.message, true))}>Print selected</button><DeleteButton className="btn sm bad" disabled={printer.busy || !queueSelection.size} onDelete={() => removeJobs(jobs.map((_, i) => i).filter(i => queueSelection.has(String(i))))}>Delete selected</DeleteButton></div>
                 {jobs.map((j, i) => (
                   <div key={i} className="row sm"><input type="checkbox" aria-label={"Select queued item " + (i + 1)} checked={queueSelection.has(String(i))} onChange={event => setQueueSelection(old => { const next = new Set(old); event.target.checked ? next.add(String(i)) : next.delete(String(i)); return next; })} />
-                    <span className="grow">{label(j.p)} <span className="mono xs mut">{j.p.code}</span></span>
+                    <span className="grow">{label(j.p)} <span className="mono xs mut">{j.p.code}</span>
+                      <span className="xs mut"> · {j.line != null ? "Sr. " + j.line + " · " : ""}{j.qtyOnLabel} {j.p.type} per sticker</span></span>
                     <input className="in mono" style={{ width: 80, minHeight: 34 }} value={j.copies} inputMode="numeric"
-                      onChange={e => setJobs(js => js.map((x, k) => k === i ? { ...x, copies: parseInt(e.target.value) || 0 } : x))} />
+                      aria-label={"Queued stickers for item " + (i + 1)} onChange={e => setJobs(js => js.map((x, k) => k === i ? { ...x, copies: parseInt(e.target.value) || 0 } : x))} />
+                    <button className="btn sm" disabled={printer.busy} aria-label={"Reprint " + label(j.p)} onClick={() => setReplacement(j)}>Reprint</button>
                     <DeleteButton className="btn sm bad" aria-label="Remove queued item" disabled={printer.busy} onDelete={() => removeJobs([i])}>✕</DeleteButton>
                   </div>))}
               </div>
@@ -497,18 +510,19 @@ export default function Labels({ args }: { args: string[] }) {
       {args[0] !== "bill" && purchaseEntry}
       <details className="card pad item-code-check"><summary><b>Item code check</b> <span className="xs mut">— finds products whose label name and QR code disagree</span></summary><ItemCodeCheck /></details>
       </>}
+      {replacement && <ReplacementLabels title={"Reprint · " + label(replacement.p)} jobs={[replacement]} onClose={() => setReplacement(null)} print={printQueue} />}
       {printer.panel}
       {aligning && createPortal(<AlignSheet cfg={cfg} />, document.getElementById("printroot")!)}
     </div>
   );
 }
 
-export function LabelView({ cfg, p, qtyOnLabel = 1, line, labelIndex = 0, bag, sourceQr }: { cfg: LabelCfg; p: Product; qtyOnLabel?: number; line?: number | string; labelIndex?: number; bag?: BagLabel; sourceQr?: string }) {
+export const LabelView = memo(function LabelView({ cfg, p, qtyOnLabel = 1, line, labelIndex = 0, bag, sourceQr }: { cfg: LabelCfg; p: Product; qtyOnLabel?: number; line?: number | string; labelIndex?: number; bag?: BagLabel; sourceQr?: string }) {
   let artwork: string;
   try { artwork = renderLabelSvg(bag ? bagLabelCfg(cfg) : cfg, p, qtyOnLabel, line, labelIndex, bag ? bagPayload(bag) : sourceQr); }
   catch (e: any) { return <div className="sm mut" role="status">{e.message || "Review the sticker settings"}</div>; }
   return <div className="lbl" style={{ width: cfg.w + "mm", height: cfg.h + "mm", padding: 0, display: "block", overflow: "hidden" }} dangerouslySetInnerHTML={{ __html: artwork }} />;
-}
+});
 
 function LabelSettings({ cfg, upd, sample, qty, onTest }: { cfg: LabelCfg; upd: (p: Partial<LabelCfg>) => void; sample: Product; qty: number; onTest?: () => void }) {
   const [printers, setPrinters] = useState<string[]>([]), [finding, setFinding] = useState(false), [printerError, setPrinterError] = useState("");

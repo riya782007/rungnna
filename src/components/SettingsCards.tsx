@@ -1,7 +1,7 @@
 import { Switch } from "./common";
 import { viaPhone, setViaPhone } from "../lib/waRelay";
 import { PRINT_KINDS, directPrinter, setDirectPrinter, setTextBills } from "../lib/printing";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db, put, now, getSetting, setSetting, type Party, type Product } from "../lib/db";
 import { toast } from "../lib/app";
@@ -9,7 +9,7 @@ import { rupees, toPaise, when } from "../lib/format";
 import { getRule, saveRule, validateKey, priceSteps, costCode, DEFAULT_RULE, type PricingRule, type RoundTo } from "../lib/pricing";
 import { blankProduct } from "../lib/products";
 import { setNoLessItems } from "../lib/billing";
-import { DEFAULT_CFG, LabelView, loadLabelCfg, type LabelCfg } from "../pages/Labels";
+import { DEFAULT_CFG, LabelView, loadLabelCfg, readLabelCfg, type LabelCfg } from "../pages/Labels";
 import { rateMark } from "../lib/label-tspl";
 import { saveLabelPatch } from "./StickerQuickBar";
 import { printedCostCode } from "../lib/label-cost-code";
@@ -45,6 +45,14 @@ export function PricingCard() {
   const [keyErr, setKeyErr] = useState<string | null>(null);
   const [cfg, setCfg] = useState<LabelCfg>(DEFAULT_CFG);
   const [justSaved, setJustSaved] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const saveLock = useRef(false);
+  const [letters, setLetters] = useState<string | null>(null);
+  const appearance = useDeferredValue(cfg);
+  const saveAppearance = async (patch: Partial<LabelCfg>) => {
+    try { setCfg(await saveLabelPatch(cfg, patch)); }
+    catch (e: any) { toast(e.message || "Could not save sticker settings", true); }
+  };
   useEffect(() => { getRule().then(r => { setRule(r); setSaved(r); setKeyErr(validateKey(r.code.key)); }); loadLabelCfg().then(setCfg); }, []);
 
   const m = rule.margin, c = rule.code;
@@ -58,11 +66,17 @@ export function PricingCard() {
   const code = cost > 0 && !(c.method === "letters" && keyErr) ? costCode(cost, rule, pk, "PCS") : "";
   const sampleProduct: Product = useMemo(() => ({ ...blankProduct(""), item: "EARRINGS", style: "K5210", color: "", type: "PCS", rate: steps?.final || 0, cost, cost_code: code, pack: pk, entry_code: "K021126" } as Product), [steps?.final, cost, code, pk]);
 
+  const previewProduct = useDeferredValue(sampleProduct);
+  const previewPack = useDeferredValue(pk);
+
   const save = async () => {
+    if (saveLock.current) return;
     const err = c.method === "letters" ? validateKey(c.key) : null;
     if (err) { setKeyErr(err); toast(err, true); return; }
-    try { const r = await saveRule(rule); setRule(r); setSaved(r); setJustSaved(true); toast("Pricing saved — every counter now prices this way"); }
+    saveLock.current = true; setSaving(true);
+    try { const r = await saveRule(rule); setRule(current => current === rule ? r : current); setSaved(r); setJustSaved(true); toast("Pricing saved — every counter now prices this way"); }
     catch (e: any) { toast(e.message, true); }
+    finally { saveLock.current = false; setSaving(false); }
   };
   const how = m.mode === "percent" ? `+ ${m.percent}%` : `${m.mode === "divide" ? "÷" : "×"} ${m.factor}`;
 
@@ -127,10 +141,13 @@ export function PricingCard() {
         </div>
         {/* moved here from printer settings (owner, 22 Oct: "printer settings only for the machine") */}
         {cfg && <div className="grid g2">
-          <label className="set-switch"><input type="checkbox" checked={!!cfg.compactCostCode} onChange={async e => setCfg(await saveLabelPatch(cfg, { compactCostCode: e.target.checked }))} />
+          <label className="set-switch"><input type="checkbox" checked={!!cfg.compactCostCode} onChange={e => void saveAppearance({ compactCostCode: e.target.checked })} />
             <span><b>Compact repeated letters</b><span className="set-help">A letter that repeats prints as a dash (RPP → RP-).</span></span></label>
           <Help label="Fake letters mixed in" help="Any letters A–Z; one is mixed into each sticker's code so it can't be read. Empty = none.">
-            <input className="in mono" value={cfg.fakeLetters ?? "Z"} placeholder="e.g. ZYAB" onChange={async e => setCfg(await saveLabelPatch(cfg, { fakeLetters: e.target.value.toUpperCase().replace(/[^A-Z]/g, "") }))} /></Help>
+            <input className="in mono" value={letters ?? cfg.fakeLetters ?? "Z"} placeholder="e.g. ZYAB"
+              onChange={e => setLetters(e.target.value.toUpperCase().replace(/[^A-Z]/g, ""))}
+              onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
+              onBlur={async () => { if (letters !== null) { await saveAppearance({ fakeLetters: letters }); setLetters(current => current === letters ? null : current); } }} /></Help>
           <div className="sm mono" aria-label="Cost code examples">{[0, 1, 2].map(i => printedCostCode("RPPX1PCS", cfg, i)).join(" · ")}</div>
         </div>}
         <label className="set-switch"><input type="checkbox" checked={c.suffix_pack} onChange={e => setC({ suffix_pack: e.target.checked })} />
@@ -150,14 +167,14 @@ export function PricingCard() {
               <li>Cost code on the sticker = <b className="mono">{code || "—"}</b></li>
             </ol>
             <div className="row" style={{ gap: 14, alignItems: "center" }}>
-              <div className="label-preview" style={{ padding: 8 }}><LabelView cfg={cfg} p={sampleProduct} qtyOnLabel={pk} line={1} /></div>
+              <div className="label-preview" style={{ padding: 8 }}><LabelView cfg={appearance} p={previewProduct} qtyOnLabel={previewPack} line={1} /></div>
               <span className="xs mut">This is the sticker as it will print ({cfg.w}×{cfg.h} mm, “{rateMark(cfg)}” before the rate).</span>
             </div>
           </> : <div className="xs mut">{c.method === "letters" && keyErr ? "Fix the code word to see the result." : "Type a cost to see the result."}</div>}
         </div>
 
         <div className="row">
-          <button className={"btn" + (dirty ? " p" : "")} onClick={save} disabled={(c.method === "letters" && !!keyErr) || !dirty}>{dirty ? "Save pricing" : "Saved"}</button>
+          <button className={"btn" + (dirty ? " p" : "")} onClick={save} disabled={saving || (c.method === "letters" && !!keyErr) || !dirty}>{saving ? "Saving…" : dirty ? "Save pricing" : "Saved"}</button>
           {dirty && <button className="linkbtn" onClick={() => { setRule(saved); setKeyErr(validateKey(saved.code.key)); }}>Undo my changes</button>}
         </div>
         {justSaved && !dirty && <div className="note ok applied-note sm" role="status">✓ Saved. Every counter prices this way from now on; stickers already printed keep their old rate.</div>}
@@ -168,8 +185,7 @@ export function PricingCard() {
 
 /* What his stickers look like on this computer, and where to change it. */
 export function StickerLookCard() {
-  const [cfg, setCfg] = useState<LabelCfg | null>(null);
-  useEffect(() => { loadLabelCfg().then(setCfg); }, []);
+  const cfg = useLiveQuery(readLabelCfg, []);
   if (!cfg) return null;
   const shown = Object.entries({ item: "Item", style: "Style", color: "Colour", cost_code: "Cost code", line: "Line no.", rate: "Rate", qty: "X packing", shop: "Shop name", code: "Barcode no.", tk: "TK" })
     .filter(([k]) => (cfg.show as any)[k] ?? (k === "line")).map(([, v]) => v);

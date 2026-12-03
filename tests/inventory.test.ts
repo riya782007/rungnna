@@ -56,3 +56,11 @@ describe("add inventory", () => {
     setScope(MAIN_STORE, "owner"); setScopePerms(new Set());
   });
 });
+
+it("saves description, photo and vendor with the stock intake", async () => {
+  const result = await createDesign(base({ material: "AD", notes: "Clear stones", photo_id: "new-photo", vendor_name: "SOLANKI", cost: 8000 }));
+  expect(result.products[0]).toMatchObject({ material: "AD", notes: "Clear stones", photo_id: "new-photo" });
+  expect(result.purchase?.items[0]).toMatchObject({ intake_vendor: "SOLANKI", photo_id: "new-photo", cost: 8000 });
+  expect(result.purchase?.supplier_id).toBeUndefined();
+  expect((await db.movements.toArray())[0]?.photo_id).toBe("new-photo");
+});

@@ -1,14 +1,19 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db, type Product } from "../lib/db";
 import { findByScan, saveProduct, label } from "../lib/products";
 import { getShop } from "../lib/billing";
-import { toast, go } from "../lib/app";
-import { Head, Thumb, Modal, PhotoButton } from "../components/common";
+import { toast, go, useApp } from "../lib/app";
+import { Head, Thumb, Modal, PhotoButton, locName } from "../components/common";
 import { photoSrc } from "../lib/image";
 import { confirmDelete } from "../lib/confirm-delete";
 import { WedgeInput } from "../components/Scanner";
+import { displayFloor, galleryItem, galleryMaterial, galleryRate, gallerySales, galleryStock, matchesGalleryProduct, photoItemHistory } from "../lib/photo-inventory";
+import { can } from "../lib/roles";
+import { usePrivate } from "../lib/privacy";
+import { when } from "../lib/format";
 
+const CropPhoto = lazy(() => import("../components/CropPhoto"));
 const Camera = lazy(() => import("../components/CustomerCamera"));
 
 /* Owner, 24 Oct (voice): "the bangles we've stickered — how do we take their pictures in the workflow, and how do
@@ -16,7 +21,8 @@ const Camera = lazy(() => import("../components/CustomerCamera"));
    1. Scan a sticker → the camera opens → one tap saves the photo on that item → scan the next one.
    2. Tick the photographed items → "Share" sends them (photo sheets with style and rate written under each picture)
       straight to WhatsApp from a phone, or saves the sheets on a computer to attach in WhatsApp Web. */
-const day = (iso?: string) => (iso || "").slice(0, 10);
+const emptyStock = { totals: new Map<string, number>(), floors: [] as string[] };
+const shopDay = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Kolkata" });
 const rupees = (p: number) => "₹" + (p / 100).toLocaleString("en-IN", { maximumFractionDigits: 2 });
 
 async function photoBlob(p: Product): Promise<Blob | null> {
@@ -65,13 +71,39 @@ export default function PhotoRound() {
   const [picked, setPicked] = useState<Set<string> | null>(null);
   const [prices, setPrices] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [open, setOpen] = useState<Product | null>(null);   // the photo shown big, to change it
+  const { me, store } = useApp();
+  const canEdit = can(me, "products.edit");
+  const showStock = can(me, "stock.view");
+  const showSales = showStock && (can(me, "sales.today") || can(me, "bills.all"));
+  const estimates = usePrivate();
+  const [open, setOpen] = useState("");
+  const [search, setSearch] = useState(""), [item, setItem] = useState(""), [material, setMaterial] = useState("");
+  const [min, setMin] = useState(""), [max, setMax] = useState(""), [floor, setFloor] = useState("");
+  const [sort, setSort] = useState("recent"), [limit, setLimit] = useState(60);
+  const filter = useDeferredValue(search);
+  const { totals: stock, floors } = useLiveQuery(() => showStock ? galleryStock(store, floor) : undefined, [showStock, store, floor])
+    || emptyStock;
+  const needsPace = showSales && sort !== "recent";
+  const sales = useLiveQuery(() => needsPace ? gallerySales(store, estimates) : new Map<string, number>(), [needsPace, store, estimates], new Map<string, number>());
   const withPhotos = useLiveQuery(() => db.products.filter(p => !p.deleted && !!(p.photo_id || p.photo_url)).toArray(), [], [] as Product[]);
-  const list = useMemo(() => [...withPhotos].sort((a, b) => (a.updated_at < b.updated_at ? 1 : -1)), [withPhotos]);
-  const today = day(new Date().toISOString());
-  // ticked: what the owner chose, or else everything photographed today
-  const chosen = picked ?? new Set(list.filter(p => day(p.updated_at) === today).map(p => p.id));
+  const options = useMemo(() => ({
+    items: [...new Set(withPhotos.map(p => galleryItem(p.item)).filter(Boolean))].sort(),
+    materials: [...new Set(withPhotos.flatMap(p => [galleryMaterial(p.material), galleryMaterial(p.category)]).filter(Boolean))].sort(),
+  }), [withPhotos]);
+  const list = useMemo(() => {
+    const lo = min ? Math.round(Number(min) * 100) : null, hi = max ? Math.round(Number(max) * 100) : null;
+    return withPhotos.filter(p => (!floor || (stock.get(p.id) || 0) > 0)
+      && matchesGalleryProduct(p, { search: filter, item, material, min: lo, max: hi })).sort((a, b) => {
+      const pace = (sales.get(b.id) || 0) - (sales.get(a.id) || 0);
+      return (needsPace ? (sort === "fast" ? pace : -pace) : 0) || b.updated_at.localeCompare(a.updated_at);
+    });
+  }, [withPhotos, filter, item, material, min, max, floor, stock, needsPace, sales, sort]);
+  useEffect(() => { setLimit(60); }, [filter, item, material, min, max, floor, sort]);
+  const today = shopDay.format(new Date());
+  const chosen = useMemo(() => picked ?? new Set(withPhotos.filter(p => Number.isFinite(Date.parse(p.updated_at)) && shopDay.format(new Date(p.updated_at)) === today).map(p => p.id)), [picked, withPhotos, today]);
   const sel = list.filter(p => chosen.has(p.id));
+  const index = list.findIndex(p => p.id === open);
+  const stockCount = list.reduce((n, p) => n + Math.max(0, stock.get(p.id) || 0), 0);
 
   const onCode = async (raw: string) => {
     const r = raw.trim(); if (!r) return;
@@ -84,9 +116,10 @@ export default function PhotoRound() {
     setCurrent(p); setCam(true);
   };
   const savePic = async (photo_id: string) => {
-    if (!current) return;
-    const fresh = (await db.products.get(current.id)) || current;
-    await saveProduct({ ...fresh, photo_id, photo_url: undefined }, true);
+    if (!current || !canEdit) return;
+    const fresh = await db.products.get(current.id);
+    if (!fresh || fresh.deleted) return toast("This product is no longer available", true);
+    await saveProduct({ ...fresh, photo_id, photo_url: undefined });
     setPicked(s => (s ? new Set([...s, fresh.id]) : s));
     toast(`Photo saved · ${label(fresh)} — scan the next sticker`);
     setCam(false); setCurrent(null);
@@ -106,60 +139,134 @@ export default function PhotoRound() {
   };
 
   return <div className="stack">
-    <Head eyebrow="Catalogue" title="Photos → customers" sub="1. Scan a sticker, take the photo. 2. Tick the photos and share them on WhatsApp." />
-    <div className="card pad stack">
+    <Head eyebrow="Catalogue" title="Photos → customers" sub="Find photographed products, check stock and share selected photos on WhatsApp.">
+      {canEdit && <a className="btn" href="#/add">Add inventory with photo</a>}
+    </Head>
+    {canEdit && <div className="card pad stack">
       <b>1. Take photos</b>
       <WedgeInput onCode={c => void onCode(c)} placeholder="Scan the item's sticker (or type its style) and press Enter" />
       {current && <div className="row" style={{ gap: 10 }}><Thumb photo_id={current.photo_id} url={current.photo_url} text={current.item} size={56} />
         <span className="grow"><b>{label(current)}</b><div className="xs mut">{current.rate ? rupees(current.rate) : ""}</div></span>
         <button className="btn p" onClick={() => setCam(true)}>Take photo</button></div>}
       {cam && current && <Suspense fallback={<div role="status">Opening camera…</div>}>
-        <Camera title={`Photo · ${label(current)}`} facing="environment" settingKey="product_camera" onPhoto={id => void savePic(id)} onClose={() => { setCam(false); }} />
+        <Camera title={`Photo · ${label(current)}`} facing="environment" settingKey="product_camera" onPhoto={id => savePic(id).catch(e => toast(e.message || "Could not save the photo", true))} onClose={() => { setCam(false); }} />
       </Suspense>}
-    </div>
+    </div>}
     <div className="card pad stack">
+      <div className="grid g3">
+        <label className="f">Find product<input className="in" value={search} onChange={e => setSearch(e.target.value)} placeholder="Item, material, style or code" /></label>
+        <label className="f">Product name<select className="in" value={item} onChange={e => setItem(e.target.value)}><option value="">All items</option>{options.items.map(x => <option key={x}>{x}</option>)}</select></label>
+        <label className="f">Material / category<select className="in" value={material} onChange={e => setMaterial(e.target.value)}><option value="">All materials</option>{options.materials.map(x => <option key={x}>{x}</option>)}</select></label>
+        <label className="f">Minimum rate ₹<input className="in" type="number" min="0" step="0.01" value={min} onChange={e => setMin(e.target.value)} /></label>
+        <label className="f">Maximum rate ₹<input className="in" type="number" min="0" step="0.01" value={max} onChange={e => setMax(e.target.value)} /></label>
+        {showStock && <label className="f">Stock floor<select className="in" value={floor} onChange={e => setFloor(e.target.value)}><option value="">All floors</option>{floors.map(f => <option key={f} value={f}>{displayFloor(f)}</option>)}</select></label>}
+      </div>
+      <div className="row">
+        <span className="grow sm"><b>{list.length} {list.length === 1 ? "design" : "designs"}{showStock ? ` · ${stockCount} in stock` : ""}</b>{showStock && <span className="mut"> · {floor ? displayFloor(floor) : "all floors"}</span>}</span>
+        {showSales && <label className="f">Order<select className="in" value={sort} onChange={e => setSort(e.target.value)}>
+          <option value="recent">Recently updated</option><option value="fast">Most sold in 30 days</option><option value="slow">Least sold in 30 days</option>
+        </select></label>}
+      </div>
+      {min && max && Number(min) > Number(max) && <div className="note warn">Maximum rate must be at least the minimum.</div>}
       <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-        <b className="grow">2. Send to customers · {sel.length} ticked</b>
+        <b className="grow">Send to customers · {sel.length} ticked</b>
         <label className="row xs"><input type="checkbox" checked={prices} onChange={e => setPrices(e.target.checked)} /> Show rates</label>
-        <button className="linkbtn" onClick={() => setPicked(new Set(list.map(p => p.id)))}>Tick all</button>
+        <button className="linkbtn" onClick={() => setPicked(new Set([...chosen, ...list.map(p => p.id)]))}>Tick matches</button>
         <button className="linkbtn" onClick={() => setPicked(new Set())}>Untick all</button>
         <button className="btn p" disabled={busy || !sel.length} onClick={() => void share()}>{busy ? "Making…" : "Share on WhatsApp"}</button>
       </div>
-      {!list.length && <div className="xs mut">No photos yet — scan a sticker above.</div>}
-      {/* Owner, 22 Nov (voice + photo): "if we want to change something it doesn't open — it is just a thumbnail".
-          The tick box ticks; the picture opens big, to retake, replace or remove it. */}
-      <div className="photo-grid">{list.slice(0, 300).map(p => <div key={p.id} className={"photo-tile" + (chosen.has(p.id) ? " on" : "")}>
+      {!list.length && <div className="xs mut">{withPhotos.length ? "No photographed products match these filters." : "No photos yet."}</div>}
+      <div className="photo-grid">{list.slice(0, limit).map(p => <div key={p.id} className={"photo-tile" + (chosen.has(p.id) ? " on" : "")}>
         <input type="checkbox" aria-label={"Tick " + label(p)} checked={chosen.has(p.id)} onChange={e => setPicked(() => { const n = new Set(chosen); e.target.checked ? n.add(p.id) : n.delete(p.id); return n; })} />
-        <button type="button" className="linkbtn" title="Open the photo — retake, replace or remove it" style={{ padding: 0 }} onClick={() => setOpen(p)}><Thumb photo_id={p.photo_id} url={p.photo_url} text={p.item} size={120} /></button>
-        <span className="xs"><b>{p.style || p.item}</b>{p.color ? " · " + p.color : ""}{p.rate ? <> · {rupees(p.rate)}</> : null}</span>
+        <button type="button" className="linkbtn" aria-label={"Open photo " + label(p)} style={{ padding: 0 }} onClick={() => setOpen(p.id)}><Thumb photo_id={p.photo_id} url={p.photo_url} text={p.item} size={120} /></button>
+        <span className="xs"><b>{p.item}</b>{p.style ? " · " + p.style : ""}</span>
+        <span className="xs mut">{[p.material || p.category, galleryRate(p) > 0 ? rupees(galleryRate(p)) : "", showStock ? `${stock.get(p.id) || 0} in stock` : ""].filter(Boolean).join(" · ")}</span>
+        {needsPace && <span className="xs mut">{sales.get(p.id) || 0} sold in 30 days</span>}
       </div>)}</div>
-      {open && <PhotoOpen product={open} onClose={() => setOpen(null)} />}
+      {list.length > limit && <button className="btn" onClick={() => setLimit(n => n + 60)}>Show more photos ({list.length - limit})</button>}
+      {index >= 0 && <PhotoOpen key={open} product={list[index]} store={store} canEdit={canEdit} showStock={showStock} showSales={showSales} seeCost={can(me, "rates.view")} estimates={estimates}
+        index={index} total={list.length} onStep={delta => { const next = list[index + delta]; if (next) setOpen(next.id); }} onClose={() => setOpen("")} />}
+
     </div>
   </div>;
 }
 
-/** One photo, big: retake it with the camera, put another picture from a file, or take it off the item. */
-function PhotoOpen({ product, onClose }: { product: Product; onClose: () => void }) {
+function PhotoOpen({ product, store, canEdit, showStock, showSales, seeCost, estimates, index, total, onStep, onClose }: {
+  product: Product; store: string; canEdit: boolean; showStock: boolean; showSales: boolean; seeCost: boolean; estimates: boolean;
+  index: number; total: number; onStep: (delta: number) => void; onClose: () => void;
+}) {
   const p = useLiveQuery(() => db.products.get(product.id), [product.id]) || product;
-  const [src, setSrc] = useState<string | null>(null);
-  useEffect(() => { let on = true; setSrc(null); photoSrc(p.photo_id, p.photo_url).then(s => on && setSrc(s || "")); return () => { on = false; }; }, [p.photo_id, p.photo_url]);
+  const history = useLiveQuery(() => showStock ? photoItemHistory(p, store, showSales, estimates) : undefined, [p.id, store, showStock, showSales, estimates]);
+  const [src, setSrc] = useState<string | null>(null), [crop, setCrop] = useState(false);
+  const [moreHistory, setMoreHistory] = useState(false);
+  const swipe = useRef<{ x: number; y: number } | null>(null);
+  useEffect(() => { let on = true; setSrc(null); photoSrc(p.photo_id, p.photo_url).then(s => on && setSrc(s || "")).catch(() => on && setSrc("")); return () => { on = false; }; }, [p.photo_id, p.photo_url]);
+  useEffect(() => {
+    if (crop) return;
+    const key = (e: KeyboardEvent) => {
+      if (!(e.key === "ArrowLeft" || e.key === "ArrowRight") || (e.target instanceof HTMLElement && e.target.closest("input,textarea,select,[contenteditable]"))) return;
+      e.preventDefault(); onStep(e.key === "ArrowLeft" ? -1 : 1);
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [crop, onStep]);
   const put = async (photo_id: string | undefined) => {
-    const fresh = (await db.products.get(p.id)) || p;
-    await saveProduct({ ...fresh, photo_id, photo_url: undefined }, true);
-    toast(photo_id ? `New photo saved · ${label(fresh)}` : `Photo taken off · ${label(fresh)}`);
+    const fresh = await db.products.get(p.id);
+    if (!fresh || fresh.deleted) throw new Error("This product is no longer available");
+    await saveProduct({ ...fresh, photo_id, photo_url: undefined });
+    toast(photo_id ? `Photo saved · ${label(fresh)}` : `Photo removed · ${label(fresh)}`);
     if (!photo_id) onClose();
   };
+  const updatePhoto = (id?: string) => void put(id).catch(e => toast(e.message || "Could not update the photo", true));
+  if (crop) return <Suspense fallback={<div role="status">Opening crop…</div>}>
+    <CropPhoto photo_id={p.photo_id} photo_url={p.photo_url} onApply={put} onClose={() => setCrop(false)} />
+  </Suspense>;
   return <Modal title={label(p)} onClose={onClose}>
     <div className="stack">
-      <div style={{ background: "#111", borderRadius: 10, minHeight: 240, display: "grid", placeItems: "center", overflow: "hidden" }}>
-        {src ? <img src={src} alt={label(p)} style={{ maxWidth: "100%", maxHeight: "60vh", objectFit: "contain" }} />
-          : <div className="pad" style={{ color: "#eee", textAlign: "center" }}>{src === null ? "Loading…" : "This photo is not on this computer yet — it was taken on another phone or computer and hasn't arrived (check the sync light, top right). Retake it here, or wait for sync."}</div>}
+      <div className="photo-stage" onTouchStart={e => {
+        const first = e.touches[0]; swipe.current = e.touches.length === 1 ? { x: first.clientX, y: first.clientY } : null;
+      }} onTouchCancel={() => { swipe.current = null; }} onTouchEnd={e => {
+        const first = swipe.current, last = e.changedTouches[0]; swipe.current = null;
+        if (!first || !last) return;
+        const dx = last.clientX - first.x, dy = last.clientY - first.y;
+        if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.4) onStep(dx > 0 ? -1 : 1);
+      }}>
+        {src ? <img src={src} alt={label(p)} draggable={false} />
+          : <div className="pad" style={{ color: "#eee", textAlign: "center" }}>{src === null ? "Loading…" : "Photo unavailable on this device."}</div>}
       </div>
-      <div className="xs mut">{[p.code, p.color, p.rate ? rupees(p.rate) : ""].filter(Boolean).join(" · ")}</div>
+      <div className="row between">
+        <button className="btn sm" onClick={() => onStep(-1)} disabled={index === 0}>← Previous photo</button>
+        <span className="xs mut">{index + 1} of {total}</span>
+        <button className="btn sm" onClick={() => onStep(1)} disabled={index + 1 >= total}>Next photo →</button>
+      </div>
+      <div className="sm">{[p.code, p.material || p.category, p.color, galleryRate(p) ? rupees(galleryRate(p)) + " per unit" : ""].filter(Boolean).join(" · ")}</div>
+      {p.notes && <div className="sm" style={{ whiteSpace: "pre-wrap" }}>{p.notes}</div>}
+      {showStock && (p.vendor_name || (seeCost && p.cost)) && <div className="sm">
+        {[p.vendor_name && "Product vendor · " + p.vendor_name, seeCost && p.cost && "Last recorded cost " + rupees(p.cost) + " per unit"].filter(Boolean).join(" · ")}
+      </div>}
+      {history && <div className="stack">
+        <div className="sm"><b>In stock</b> · {history.stock.reduce((n, row) => n + row.qty, 0)}{history.stock.length ? " · " + history.stock.map(row => `${locName(row.location) || displayFloor(row.location.floor)} ${row.qty}`).join(" · ") : ""}</div>
+        <section className="stack">
+          <b className="sm">Stock received</b>
+          {!history.received.length && <span className="sm mut">No intake recorded in this company.</span>}
+          {history.received.slice(0, moreHistory ? undefined : 3).map(row => <div className="sm" key={row.key}>
+            {when(row.at)} · {row.qty} {p.type}{row.vendor ? " · " + row.vendor : ""}{seeCost && row.cost ? " · " + rupees(row.cost) + " cost per unit" : ""}
+          </div>)}
+        </section>
+        {showSales && <section className="stack">
+          <b className="sm">Sold · {history.soldRecently} in the last 30 days</b>
+          {!history.sold.length && <span className="sm mut">No recorded sales in this company.</span>}
+          {history.sold.slice(0, moreHistory ? undefined : 3).map(row => <div className="sm" key={row.key}>
+            {when(row.at)} · {row.qty} {p.type}{row.rates.length ? " · " + rupees(row.rates[0]) + (row.rates.length > 1 ? "–" + rupees(row.rates[row.rates.length - 1]) : "") + " per unit" : ""}
+          </div>)}
+        </section>}
+        {(history.received.length > 3 || history.sold.length > 3) && <button className="btn sm" onClick={() => setMoreHistory(value => !value)}>{moreHistory ? "Show recent activity" : "Show all activity"}</button>}
+      </div>}
       <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-        <PhotoButton webcam label="Retake / change photo" onChange={id => void put(id)} />
-        <button className="btn" onClick={() => go("product/" + p.id)}>Open product</button>
-        <button className="btn bad" onClick={async () => { if (await confirmDelete("Take this photo off " + label(p) + "?")) await put(undefined); }}>Remove photo</button>
+        {canEdit && <><PhotoButton webcam label="Retake / change photo" onChange={updatePhoto} />
+          <button className="btn" disabled={!src} onClick={() => setCrop(true)}>Crop photo</button>
+          <button className="btn bad" onClick={async () => { if (await confirmDelete("Take this photo off " + label(p) + "?")) updatePhoto(); }}>Remove photo</button></>}
+        {showStock && <button className="btn" onClick={() => go("product/" + p.id)}>Open product</button>}
       </div>
     </div>
   </Modal>;

@@ -3,9 +3,7 @@ import { blankProduct, saveProduct } from "./products";
 import { newPurchase, finalizePurchase } from "./stockin";
 import { getRule, priceFromCost, retailFromRate } from "./pricing";
 import { requirePerm } from "./scope";
-import { assertLocation } from "./stores";
-import { assertUnlocked } from "./finance";
-import { uid, now } from "./db";
+import { uid } from "./db";
 
 /* ===========================================================================
    Add inventory — one design, many variants, in one go (the reference console's
@@ -24,7 +22,7 @@ export type DesignInput = {
   rate: number;            // paise per piece, 0 = work it out from cost with the shop's pricing rule
   retail_rate?: number; mrp?: number;
   rack: string;            // location the pieces go to (needed when any quantity > 0)
-  photo_id?: string; by: string;
+  photo_id?: string; notes?: string; by: string;
   variants: Variant[];
 };
 
@@ -72,13 +70,9 @@ export async function createDesign(d: DesignInput): Promise<{ products: Product[
   const why = validateDesign(d); if (why) throw new Error(why);
   if (d.variants.some(v => v.qty > 0)) requirePerm("stock.in", "stock in");
   const rule = await getRule();
-  /* Pre-flight the checks finalizePurchase would make LAST. It runs outside the product
-     transaction, so a locked period or a bad rack used to leave every variant created with
-     zero stock and no stock-in to match — a mess to unpick by hand. Fail before writing. */
-  if (d.variants.some(v => v.qty > 0)) { await assertLocation(d.rack); await assertUnlocked(now()); }
-  const products: Product[] = [], lines: PurchaseLine[] = [];
-  const minted = new Set<string>();
-  await db.transaction("rw", [db.products, db.outbox, db.config, db.settings], async () => {
+  return db.transaction("rw", [db.products, db.outbox, db.config, db.settings, db.purchases, db.movements, db.stock, db.locations, db.stores], async () => {
+    const products: Product[] = [], lines: PurchaseLine[] = [];
+    const minted = new Set<string>();
     for (const v of d.variants) {
       const typed = v.rate || d.rate;
       const priced = d.cost ? priceFromCost(d.cost, rule, d.pack, d.type) : null;
@@ -103,20 +97,21 @@ export async function createDesign(d: DesignInput): Promise<{ products: Product[
         pack: d.pack, rate, wholesale_rate: rate, retail_rate: d.retail_rate || base.retail_rate || retailFromRate(rate, rule) || undefined, mrp: d.mrp || base.mrp || 0,
         cost: d.cost || base.cost, cost_code: d.cost ? priceFromCost(d.cost, rule, d.pack, d.type).cost_code : base.cost_code,
         price_locked: typed ? 1 : base.price_locked,
-        photo_id: base.photo_id || d.photo_id,
+        notes: d.notes?.trim() || base.notes,
+        ...(d.photo_id ? { photo_id: d.photo_id, photo_url: undefined } : {}),
       };
       const saved = (await saveProduct(p)) as Product;
       products.push(saved);
       // whole packets get one sticker each; leftover loose pieces get their own line
       const full = d.pack > 1 ? Math.floor(v.qty / d.pack) : 0, loose = d.pack > 1 ? v.qty % d.pack : v.qty;
-      const line = (pack: number, pkts: number, qty: number): PurchaseLine => ({ id: uid(), product_id: saved.id, code: saved.code, item: saved.item, style: saved.style, color: saved.color, pack, pkts, qty, cost: d.cost, rate, isNew: !old });
+      const line = (pack: number, pkts: number, qty: number): PurchaseLine => ({ id: uid(), product_id: saved.id, code: saved.code, item: saved.item, style: saved.style, color: saved.color, pack, pkts, qty, cost: d.cost, rate, isNew: !old, photo_id: d.photo_id, intake_vendor: d.vendor_name });
       if (full) lines.push(line(d.pack, full, full * d.pack));
       if (loose) lines.push(line(1, 0, loose));
     }
+    if (!lines.length) return { products };
+    // The vendor is kept on the product and line without creating a supplier payable.
+    const purchase = await finalizePurchase({ ...newPurchase(d.by, d.rack), items: lines,
+      note: `Add inventory: ${d.item} ${d.style}${d.vendor_name ? " · vendor " + d.vendor_name : ""}` });
+    return { products, purchase };
   });
-  if (!lines.length) return { products };
-  // not a supplier bill: the vendor stays on the products, so nothing is added to what we owe them
-  const purchase = await finalizePurchase({ ...newPurchase(d.by, d.rack), items: lines,
-    note: `Add inventory: ${d.item} ${d.style}${d.vendor_name ? " · vendor " + d.vendor_name : ""}` });
-  return { products, purchase };
 }

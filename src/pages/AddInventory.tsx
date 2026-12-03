@@ -2,7 +2,7 @@ import { SpeakText } from "../components/Voice";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db } from "../lib/db";
-import { Head, LocationSelect, PhotoButton, MoneyInput } from "../components/common";
+import { Head, LocationSelect, ImageAssist, MoneyInput } from "../components/common";
 import { useApp, toast, go } from "../lib/app";
 import { can } from "../lib/roles";
 import { rupees } from "../lib/format";
@@ -24,6 +24,7 @@ export default function AddInventory() {
   const [tax, setTax] = useState<Taxonomy | null>(null), [rule, setRule] = useState<PricingRule | null>(null);
   const [busy, setBusy] = useState(false), [newColour, setNewColour] = useState(""), [newSize, setNewSize] = useState("");
   const lock = useRef(false);
+  const [photoBusy, setPhotoBusy] = useState(false);
   const vendors = useLiveQuery(() => db.parties.filter(p => p.kind === "supplier" && !p.deleted).toArray(), [], []);
   const items = useLiveQuery(async () => [...new Set([...DEFAULT_ITEMS, ...(await db.products.filter(p => !p.deleted && !!p.item).toArray()).map(p => p.item)])].sort(), [], DEFAULT_ITEMS);
   useEffect(() => { getTaxonomy().then(setTax); getRule().then(setRule); }, []);
@@ -39,7 +40,7 @@ export default function AddInventory() {
 
   const toggle = (list: string[], v: string, setList: (x: string[]) => void) => setList(list.includes(v) ? list.filter(x => x !== v) : [...list, v]);
   const save = async (print: boolean) => {
-    if (lock.current) return;
+    if (lock.current || photoBusy) return;
     const input = { ...d, variants: d.variants.length ? d.variants : [{ color: "", size: "", qty: 0 }] };
     const why = validateDesign(input); if (why) return toast(why, true);
     lock.current = true; setBusy(true);
@@ -68,7 +69,9 @@ export default function AddInventory() {
           <label className="f">Collection / style<select className="in" value={d.collection || ""} onChange={e => set({ collection: e.target.value })}><option value="">—</option>{tax?.styles.map(c => <option key={c}>{c}</option>)}</select></label>
           <label className="f">HSN<input className="in mono" inputMode="numeric" value={d.hsn || ""} onChange={e => set({ hsn: e.target.value.replace(/\D/g, "").slice(0, 8) })} placeholder="shop default" /></label>
           <label className="f">GST %<input className="in mono" inputMode="decimal" value={d.gst_rate ?? ""} onChange={e => set({ gst_rate: e.target.value === "" ? null : Number(e.target.value) })} placeholder="shop rate" /></label>
-          <div className="f"><span>Photo</span><PhotoButton value={d.photo_id} onChange={v => set({ photo_id: v })} label="Design photo" /></div>
+          <label className="f">Material<input className="in" value={d.material || ""} onChange={e => set({ material: e.target.value })} placeholder="e.g. AD, kundan, brass" /></label>
+          <label className="f" style={{ gridColumn: "1/-1" }}>Product description<textarea className="in" rows={2} value={d.notes || ""} onChange={e => set({ notes: e.target.value })} /></label>
+          <div style={{ gridColumn: "1/-1" }}><ImageAssist product={{ ...d, category: d.category || "", color: colours.join(", ") }} onPhoto={photo_id => set({ photo_id })} disabled={busy || photoBusy} onBusyChange={setPhotoBusy} /></div>
         </div></section>
 
         <section className="card"><header><h3>2 · Price</h3></header><div className="pad grid g3">
@@ -112,8 +115,8 @@ export default function AddInventory() {
           <div className="hero three add-sum"><div><span className="k">Designs</span><b>{Math.max(1, d.variants.length)}</b></div><div><span className="k">Pieces</span><b>{pieces}</b></div><div><span className="k">Stickers</span><b>{labels}</b></div></div>
           {!!pieces && (d.rate || suggested) && <div className="xs mut">Stock value at wholesale ≈ {rupees(pieces * (d.rate || suggested?.rate || 0))}</div>}
           {problem && <div className="note warn sm">{problem}</div>}
-          <button className="btn p big" disabled={busy || !!problem} onClick={() => save(true)}>{busy ? "Saving…" : pieces ? `Save & print ${labels} stickers` : "Save design"}</button>
-          {!!pieces && <button className="btn" disabled={busy || !!problem} onClick={() => save(false)}>Save, add another</button>}
+          <button className="btn p big" disabled={busy || photoBusy || !!problem} onClick={() => save(true)}>{busy ? "Saving…" : pieces ? `Save & print ${labels} stickers` : "Save design"}</button>
+          {!!pieces && <button className="btn" disabled={busy || photoBusy || !!problem} onClick={() => save(false)}>Save, add another</button>}
           <div className="xs mut">Same style + colour + size from the same vendor updates the existing product instead of making a copy.</div>
         </div></section>
       </aside>
