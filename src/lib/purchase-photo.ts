@@ -66,6 +66,34 @@ export function pricePhotoRows(rows: PhotoRow[], rule: PricingRule): PhotoRow[] 
     } catch { return r; }
   });
 }
+/* Owner, 5 Dec 16:34–19:11 (voice + video + bill photo): the supplier's bill counts in packs — "Pack (12 Pcs)",
+   Quantity 13, Rate 414, Total 5382. Read as printed, the line became 13 PIECES in boxes of 12 ("1+1" stickers),
+   at ₹414 a piece, priced ₹970; he cut all 27 lines into dozens by hand. A line whose unit is a pack, packet, box
+   or dozen of N pieces is now turned into pieces when it is read: 13 × 12 = 156 pieces, ₹414 ÷ 12 = ₹34.50 a
+   piece, unit PCS, N pieces in each box — so the shop rule prices one piece and 13 stickers print (one per pack).
+   The line's total is unchanged (156 × 34.50 = 13 × 414). */
+const PACK_UNIT = /^(PACKS?|PACKETS?|PKTS?|BOX(ES)?|DOZ(EN)?S?|DZN?|CARDS?)$/;
+/** Pieces in one pack of this line: the "12" of "Pack (12 Pcs)", the pack column, or 12 for a dozen. 0 = not a pack line. */
+export function piecesInPack(r: Pick<PhotoRow, "unit" | "pack">): number {
+  const raw = String(r.unit || "").toUpperCase();
+  const inUnit = /(\d+)\s*(?:PCS?|PIECES?|NOS?)\b/.exec(raw);
+  const word = raw.replace(/\(.*\)/g, " ").replace(/[^A-Z]/g, " ").trim().split(/\s+/)[0] || "";
+  if (!PACK_UNIT.test(word)) return 0;
+  const n = inUnit ? Number(inUnit[1]) : Number(r.pack) > 1 ? Number(r.pack) : /^D/.test(word) ? 12 : 0;
+  return Number.isSafeInteger(n) && n > 1 && n <= 10000 ? n : 0;
+}
+const money2 = (v: string, by: number) => { const n = Number(String(v || "").replace(/,/g, "")); return n > 0 ? String(Math.round((n / by) * 100) / 100) : v; };
+export function packsToPieces(rows: PhotoRow[]): { rows: PhotoRow[]; changed: number } {
+  let changed = 0;
+  const out = rows.map(r => {
+    const n = piecesInPack(r), q = Number(r.qty);
+    if (!n || !(Number.isSafeInteger(q) && q > 0)) return r;
+    changed++;
+    return { ...r, unit: "PCS", qty: String(q * n), pack: String(n), packSource: "bill" as const, stickers: "",
+      cost: money2(r.cost, n), ...(r.billCost ? { billCost: money2(r.billCost, n) } : {}), rate: r.rate ? money2(r.rate, n) : r.rate, item_code: undefined };
+  });
+  return { rows: out, changed };
+}
 /* Apply the supplier's terms (rate ÷ divisor, then less %) to every printed cost. Shown to the owner to review; call once. */
 export function applyVendorTerms(rows: PhotoRow[], v?: Pick<Party, "less_pct" | "rate_divisor">): PhotoRow[] {
   return rows.map(r => (r.termsDone ? r : { ...r, cost: vendorCost(r.cost, v), termsDone: true }));
@@ -73,9 +101,11 @@ export function applyVendorTerms(rows: PhotoRow[], v?: Pick<Party, "less_pct" | 
 /** "Apply shop pricing", pressed on purpose: every line with a cost gets its selling rate from the shop's rule again
     (after vendor terms changed the costs, the old rates were worked out from the wrong cost). */
 export function repricePhotoRows(rows: PhotoRow[], rule: PricingRule): { rows: PhotoRow[]; priced: number } {
+  // Owner, 5 Dec (video): +124% set, "Apply shop pricing again" pressed three times, "0 lines priced" — every line of
+  // his bill was in PACK, and only PCS / PAIR / SET lines were priced. Every line that has a cost is priced now.
   let priced = 0;
   const out = rows.map(r => {
-    if (!r.cost.trim() || !/^(PCS|PAIR|SET)$/i.test(r.unit.trim())) return r;
+    if (!r.cost.trim()) return r;
     try {
       const cost = moneyInput(r.cost); if (cost <= 0) return r;
       priced++;
@@ -278,9 +308,17 @@ export async function savePhotoPurchase(rows: PhotoRow[], input: { by: string; r
         throw new Error(`Article ${row.style}${row.color ? " · " + row.color : ""} is on two lines that differ in rate, cost, unit or packet. Make them match, or change one line's style/colour.`);
       seen.set(key, row);
       const old = await findByKey({ model: row.style, style: row.style, color: row.color, vendor_id: supplier.id });
-      if (old && old.type !== row.unit.toUpperCase()) throw new Error("Unit differs from the existing article. Review before saving.");
+      /* Owner, 5 Dec 19:07 (photo): his first try saved these articles in PACK; corrected to PCS, the whole bill refused
+         to save or print ("Unit differs…"). An article with no stock yet simply takes the bill's unit; one with stock
+         says which article and what to do. */
+      let unitFix = "";
+      if (old && old.type !== row.unit.toUpperCase()) {
+        const held = (await db.stock.where("product_id").equals(old.id).toArray()).some(c => c.qty !== 0);
+        if (held) throw new Error(`Article ${row.style}${row.color ? " · " + row.color : ""} is already in stock as ${old.type}, this bill says ${row.unit}. Change this line's Unit to ${old.type}, or give it its own style.`);
+        unitFix = row.unit.toUpperCase();
+      }
       const code = priceFromCost(row.cost, rule, row.pack, row.unit).cost_code;
-      const p: Product = old ? { ...old, item: row.item, hsn: row.hsn || old.hsn, cost: row.cost, rate: row.rate, retail_rate: old.retail_rate || retailFromRate(row.rate, rule) || undefined, price_locked: 1, cost_code: code, pack: row.pack, item_code: row.item_code || old.item_code, ref: row.ref ?? old.ref, collection: row.collection?.trim() || old.collection, material: row.material?.trim() || old.material, photo_id: row.photo_id || old.photo_id } : { ...blankProduct(input.by), item: row.item, style: row.style, model: row.style, color: row.color, item_code: row.item_code, ref: row.ref, type: row.unit, hsn: row.hsn, rate: row.rate, retail_rate: retailFromRate(row.rate, rule) || undefined, cost: row.cost, cost_code: code, price_locked: 1, vendor_id: supplier.id, vendor_name: supplier.name, pack: row.pack, collection: row.collection?.trim() || undefined, material: row.material?.trim() || undefined, photo_id: row.photo_id };
+      const p: Product = old ? { ...old, ...(unitFix ? { type: unitFix } : {}), item: row.item, hsn: row.hsn || old.hsn, cost: row.cost, rate: row.rate, retail_rate: old.retail_rate || retailFromRate(row.rate, rule) || undefined, price_locked: 1, cost_code: code, pack: row.pack, item_code: row.item_code || old.item_code, ref: row.ref ?? old.ref, collection: row.collection?.trim() || old.collection, material: row.material?.trim() || old.material, photo_id: row.photo_id || old.photo_id } : { ...blankProduct(input.by), item: row.item, style: row.style, model: row.style, color: row.color, item_code: row.item_code, ref: row.ref, type: row.unit, hsn: row.hsn, rate: row.rate, retail_rate: retailFromRate(row.rate, rule) || undefined, cost: row.cost, cost_code: code, price_locked: 1, vendor_id: supplier.id, vendor_name: supplier.name, pack: row.pack, collection: row.collection?.trim() || undefined, material: row.material?.trim() || undefined, photo_id: row.photo_id };
       const saved = await saveProduct(p);
       // Packet-entry totals are recomputed as pkts × pack by stock-in. A partial
       // packet keeps the supplier's exact unit total; label_pack retains its sticker size.

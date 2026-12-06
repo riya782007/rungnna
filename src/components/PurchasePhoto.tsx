@@ -12,7 +12,7 @@ import { compress, savePhoto } from "../lib/image";
 import { getRule, costCode, type PricingRule } from "../lib/pricing";
 import {
   preparePhotoRows, savePhotoPurchase, validatePhotoRows, pricePhotoRows, applyVendorTerms, repricePhotoRows, suspiciousCosts, restoreBillCosts,
-  autoArticle, autoArticleCount, draftLabelProducts, combineRepeatedRows, keepRepeatsApart, byBoxes, unfinishedRow, labelCountFor, lineSignature, isSamePage, nextPageNo, continueSr, readDiscount, readMultiplier, readExtra, applyCosting, spreadExtra, costingOf, type PhotoRow,
+  autoArticle, autoArticleCount, packsToPieces, piecesInPack, draftLabelProducts, combineRepeatedRows, keepRepeatsApart, byBoxes, unfinishedRow, labelCountFor, lineSignature, isSamePage, nextPageNo, continueSr, readDiscount, readMultiplier, readExtra, applyCosting, spreadExtra, costingOf, type PhotoRow,
 } from "../lib/purchase-photo";
 import { applyPhotoQuantities, copyLineBelow, readCount, repeatPhotoCount, stickersPerPacket, type RepeatedCountField } from "../lib/purchase-quantities";
 import { purchaseLabelJobs } from "../lib/purchase-labels";
@@ -461,7 +461,10 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
         const checked = checkBill(readSoFar.current, total, { amount: out.discount_amount, pct: out.discount_pct });
         // keep the bill's own cost on each line; a "selling rate" equal to the cost is just the supplier's price
         // read twice (owner's bill, 18 Oct: rate 170 = cost 170), so it is left for shop pricing to fill
-        const read: PhotoRow[] = checked.rows.slice(before).map(({ amount: _a, box, ...r }) => ({ ...r, ...byBoxes(box, r.qty, r.pack), billCost: r.cost, rate: r.rate && Number(r.rate) === Number(r.cost) ? "" : r.rate }));
+        const asRead: PhotoRow[] = checked.rows.slice(before).map(({ amount: _a, box, ...r }) => ({ ...r, ...byBoxes(box, r.qty, r.pack), billCost: r.cost, rate: r.rate && Number(r.rate) === Number(r.cost) ? "" : r.rate }));
+        // owner, 5 Dec: "Pack (12 Pcs)" × 13 at ₹414 → 156 pieces at ₹34.50, 13 stickers (purchase-photo.ts)
+        const { rows: read, changed: inPacks } = packsToPieces(asRead);
+        if (inPacks) toast(`${inPacks} line${inPacks === 1 ? " was" : "s were"} counted in packs on the bill — turned into pieces (qty × pieces per pack, cost ÷ pieces per pack)`);
         // bills that print no article get one built from item + rate, so the lines neither collide nor merge
         const readName = OWN_SHOP.test(text(out.supplier)) ? "" : text(out.supplier).trim();
         const supplier = current.supplier || matchSupplier(readName, suppliers)?.id || "";
@@ -1074,6 +1077,10 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
           : <button className="btn" disabled={busy} title="Printed cost ÷ rate divisor, then less %. Each line only once." onClick={() => applyTerms(vendor)}>
               Apply vendor terms{vendor.less_pct ? ` (${vendor.less_pct}% less)` : ""}{(vendor.rate_divisor || 1) !== 1 ? ` (÷${vendor.rate_divisor})` : ""}{d.rows.some(r => r.termsDone) ? ` to ${d.rows.filter(r => !r.termsDone).length} new lines` : ""}</button>)}
         <button className="btn" disabled={busy} onClick={() => void price()}>{done.pricing && done.pricingSig === costSig(d.rows) ? "Apply shop pricing again" : "Apply shop pricing"}</button>
+        {/* owner, 5 Dec: a bill read before the fix, still on screen with its lines in packs */}
+        {d.rows.some(r => piecesInPack(r) > 0) && <button className="btn p" disabled={busy} title="Qty × pieces in a pack, cost ÷ pieces in a pack, unit PCS, one sticker per pack — then the shop rule prices one piece"
+          onClick={() => { const { rows, changed } = packsToPieces(d.rows); void price(rows, `${changed} pack line${changed === 1 ? "" : "s"} turned into pieces · `); }}>
+          Packs → pieces ({d.rows.filter(r => piecesInPack(r) > 0).length} lines)</button>}
         <span>Goods cost ₹{total}</span>
         <label className="f">Supplier payable ₹<input className="in" inputMode="decimal" value={d.total} onChange={e => set({ total: e.target.value })} /></label></div>
       <BillCosting d={d} busy={busy} onChange={onCosting} />

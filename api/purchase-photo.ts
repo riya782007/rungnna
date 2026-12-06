@@ -79,6 +79,7 @@ HANDWRITTEN ESTIMATE FORMS
 READING THE COLUMNS
 - sr is the line's own serial as the bill prints it, so stickers can point back to the bill line. Bills that number lines box-wise print it like "1-10" (box 1, line 10): use that one when the bill has both a plain Sr. column and a box-line column. Leave it empty on handwritten forms whose serial column holds a circled box count.
 - qty is the PIECE count. When a bill has both a Box column and a Qty column (e.g. Box 4, Qty 23 Pcs), qty is 23 and box is 4. Never multiply them.
+- A bill that sells in packs writes the unit with the pack size, e.g. UOM "Pack (12 Pcs)", "Dozen", "Box of 6", and its Quantity and Rate are per pack. Copy them exactly as printed (Quantity 13, Rate 414 = 13 packs at 414 a pack), set unit to PACKET, DOZEN or BOX and pack to the pieces in one pack (12). Never multiply or divide them yourself; the app turns packs into pieces.
 - Printed bills often have three count columns "Box | Pcs | Qty" (e.g. Box 4, Pcs 12, Qty 48PC): box is 4, pack is 12 (pieces in one box), qty is 48 — the Qty column. The Box column is never the quantity. If the Qty cell is unreadable, leave qty empty rather than copying Box.
 - Read the lines strictly top to bottom, one output row per printed line, in the bill's order. Never output a line twice and never skip one: the number of rows must equal the number of item lines.
 - cost is the UNIT rate, never the line total. If a row shows Rate 273.00 and Total 6279.00, cost is 273.

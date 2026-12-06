@@ -79,9 +79,11 @@ describe("vendor terms on purchase cost", () => {
     const rule = { ...DEFAULT_RULE, margin: { ...DEFAULT_RULE.margin, mode: "multiply" as const, factor: 2.5, round_to: 1 } };
     const r = { item: "X", style: "S", color: "", unit: "PCS", hsn: "", qty: "1", cost: "100", rate: "999" } as PhotoRow;
     const { rows, priced } = repricePhotoRows([r, { ...r, cost: "" }, { ...r, unit: "BOX" }], rule);
-    expect(priced).toBe(1);
+    // owner, 5 Dec: a line in BOX / PACK with a cost is priced too — skipping them gave "0 lines priced" on his pack bill
+    expect(priced).toBe(2);
     expect(Number(rows[0].rate)).toBeGreaterThan(200); expect(Number(rows[0].rate) % 2).toBe(0);   // from cost, even
-    expect(rows[1].rate).toBe("999"); expect(rows[2].rate).toBe("999");                            // nothing to price from: untouched
+    expect(rows[1].rate).toBe("999");                                                              // nothing to price from: untouched
+    expect(rows[2].rate).toBe(rows[0].rate);
   });
 });
 
