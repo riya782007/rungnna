@@ -59,10 +59,13 @@ describe("a supplier bill counted in packs of 12", () => {
     await savePhotoPurchase(ready, { by: "o", rack: "rack", supplierId: "supplier", billNo: "B2", note: "" });
     expect((await db.products.get("old"))?.type).toBe("PCS");
   });
-  it("an article already in stock in another unit says which one and what to do", async () => {
-    await db.products.put({ ...blankProduct("o"), id: "old", vendor_id: "supplier", item: "HAIR CLUTCHER", type: "PACK", style: "T312407927", model: "T312407927", color: "" });
+  it("an article already in stock in another unit never stops the bill: it saves, keeps its unit, and adds the stock", async () => {
+    await db.products.put({ ...blankProduct("o"), id: "old", vendor_id: "supplier", item: "HAIR CLUTCHER", type: "PACKET", style: "T312407927", model: "T312407927", color: "" });
     await db.stock.put({ key: "old|rack", product_id: "old", loc_id: "rack", qty: 5 } as any);
     const ready = await preparePhotoRows(priced([bill[0]]), "supplier", "1");
-    await expect(savePhotoPurchase(ready, { by: "o", rack: "rack", supplierId: "supplier", billNo: "B3", note: "" })).rejects.toThrow(/T312407927 is already in stock as PACK/);
+    const saved = await savePhotoPurchase(ready, { by: "o", rack: "rack", supplierId: "supplier", billNo: "B3", note: "" });
+    expect((await db.products.get("old"))?.type).toBe("PACKET");
+    expect((await db.stock.where("product_id").equals("old").toArray()).reduce((n, c) => n + c.qty, 0)).toBe(5 + 156);
+    expect(purchaseLabelJobs(saved, await db.products.toArray())).toMatchObject([{ qtyOnLabel: 12, copies: 13 }]);
   });
 });

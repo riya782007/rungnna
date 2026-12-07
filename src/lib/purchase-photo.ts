@@ -314,8 +314,9 @@ export async function savePhotoPurchase(rows: PhotoRow[], input: { by: string; r
       let unitFix = "";
       if (old && old.type !== row.unit.toUpperCase()) {
         const held = (await db.stock.where("product_id").equals(old.id).toArray()).some(c => c.qty !== 0);
-        if (held) throw new Error(`Article ${row.style}${row.color ? " · " + row.color : ""} is already in stock as ${old.type}, this bill says ${row.unit}. Change this line's Unit to ${old.type}, or give it its own style.`);
-        unitFix = row.unit.toUpperCase();
+        // owner, 7 Dec 10:31 (video): this message stopped Approve and printing too. It never stops the bill now: an
+        // article already in stock keeps its unit, and the bill saves and prints.
+        if (!held) unitFix = row.unit.toUpperCase();
       }
       const code = priceFromCost(row.cost, rule, row.pack, row.unit).cost_code;
       const p: Product = old ? { ...old, ...(unitFix ? { type: unitFix } : {}), item: row.item, hsn: row.hsn || old.hsn, cost: row.cost, rate: row.rate, retail_rate: old.retail_rate || retailFromRate(row.rate, rule) || undefined, price_locked: 1, cost_code: code, pack: row.pack, item_code: row.item_code || old.item_code, ref: row.ref ?? old.ref, collection: row.collection?.trim() || old.collection, material: row.material?.trim() || old.material, photo_id: row.photo_id || old.photo_id } : { ...blankProduct(input.by), item: row.item, style: row.style, model: row.style, color: row.color, item_code: row.item_code, ref: row.ref, type: row.unit, hsn: row.hsn, rate: row.rate, retail_rate: retailFromRate(row.rate, rule) || undefined, cost: row.cost, cost_code: code, price_locked: 1, vendor_id: supplier.id, vendor_name: supplier.name, pack: row.pack, collection: row.collection?.trim() || undefined, material: row.material?.trim() || undefined, photo_id: row.photo_id };
