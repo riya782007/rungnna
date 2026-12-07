@@ -290,8 +290,10 @@ export async function savePhotoPurchase(rows: PhotoRow[], input: { by: string; r
   const multiplier = input.labelMultiplier ?? 1;
   if (![1, 2, 3].includes(multiplier)) throw new Error("Choose a sticker multiplier from 1 to 3");
   if (labelCountFor(checked) * multiplier > 5000) throw new Error("Purchase exceeds the 5000-label batch limit. Reduce stickers or split it before saving.");
-  const invoice_total = input.invoiceTotal?.trim() ? moneyInput(input.invoiceTotal) : undefined;
-  if (invoice_total !== undefined && invoice_total <= 0) throw new Error("Check supplier invoice total");
+  // the supplier's total is only a note: a typo there never stops the bill (owner, 7 Dec)
+  let invoice_total: number | undefined;
+  try { invoice_total = input.invoiceTotal?.trim() ? moneyInput(input.invoiceTotal.replace(/[₹,\s]/g, "")) : undefined; } catch { invoice_total = undefined; }
+  if (invoice_total !== undefined && invoice_total <= 0) invoice_total = undefined;
   return db.transaction("rw", [db.products, db.purchases, db.parties, db.movements, db.stock, db.outbox, db.settings, db.config, db.locations, db.stores], async () => {
     const supplier = await db.parties.get(input.supplierId);
     if (!supplier || supplier.deleted || supplier.kind !== "supplier") throw new Error("Choose a supplier account");
@@ -406,4 +408,87 @@ export function continueSr<T extends { sr?: string }>(rows: T[]): T[] {
 }
 export function lineSignature(lines: { style: string; color: string; qty: number; cost: number }[]): string {
   return lines.map(l => [l.style.trim().toUpperCase(), (l.color || "").trim().toUpperCase(), l.qty, Math.round(l.cost)].join("|")).sort().join(";");
+}
+
+/* ===========================================================================
+   Bill doctor. Owner, 5–7 Dec (voice, video): a single line — a unit, a typo, a pack quantity — stopped the
+   whole bill, so no sticker printed, and every fix had to be typed line by line. Riya, 7 Dec: "label printing
+   and billing must not stop like this ever; fixes should apply to all the rows".
+   1. repairRows: everything that can be put right without guessing is put right on every line at once.
+   2. splitForSave: a line that still cannot be saved is held back with its reason; every other line saves and
+      prints. One line never stops the bill.
+   3. billCheck: the bill's own total says when the quantities or the costs are out by a pack size, and one tap
+      corrects all those lines together.
+=========================================================================== */
+const cleanNum = (v: string) => String(v ?? "").replace(/[₹,\s]|rs\.?/gi, "").replace(/\.{2,}/g, ".").replace(/\.$/, "");
+export function repairRows(input: PhotoRow[]): { rows: PhotoRow[]; fixes: string[] } {
+  const fixes = new Set<string>();
+  // packs are turned into pieces when the bill is read (and by the "Packs → pieces" button), never silently here:
+  // a line kept in PACKET on purpose stays as it is
+  const rows = input.map(r => {
+    const o = { ...r };
+    for (const k of ["qty", "cost", "rate", "pack", "stickers"] as const) {
+      const v = o[k]; if (v === undefined) continue;
+      const c = cleanNum(v); if (c !== v.trim()) { o[k] = c; fixes.add("numbers cleaned (₹, commas, double dots)"); }
+    }
+    if (/^\d+\.0+$/.test(o.qty)) o.qty = String(parseInt(o.qty, 10));
+    if (o.pack && !(Number.isSafeInteger(Number(o.pack)) && Number(o.pack) >= 1 && Number(o.pack) <= 10000)) {
+      const n = parseInt(o.pack, 10); o.pack = n >= 1 && n <= 10000 ? String(n) : "1"; fixes.add("pieces per box corrected");
+    }
+    if (o.stickers?.trim() && !(Number.isSafeInteger(Number(o.stickers)) && Number(o.stickers) >= 0 && Number(o.stickers) <= 5000)) { o.stickers = ""; fixes.add("stickers counted again (one per box)"); }
+    const unit = normUnit(o.unit || "");
+    if (!UNIT_RE.test(o.unit)) { o.unit = UNIT_RE.test(unit) ? unit : "PCS"; fixes.add("unit set to PCS where it was unclear"); }
+    else o.unit = o.unit.trim().toUpperCase();
+    if (o.item_code && !/^\d+$/.test(o.item_code.trim())) { o.item_code = undefined; fixes.add("old item code left out where it was not a number"); }
+    if (o.ref && /[~\u0000-\u001f\u007f]/.test(o.ref)) { o.ref = o.ref.replace(/[~\u0000-\u001f\u007f]/g, "-"); fixes.add("reference cleaned"); }
+    if (o.hsn && !/^\d{4,8}$/.test(o.hsn.replace(/\s/g, ""))) { o.hsn = ""; fixes.add("unclear HSN left blank"); }
+    else if (o.hsn) o.hsn = o.hsn.replace(/\s/g, "");
+    o.item = o.item.trim().toUpperCase(); o.style = o.style.trim().toUpperCase();
+    return o;
+  });
+  return { rows, fixes: [...fixes] };
+}
+
+/** Why this line cannot be saved yet ("" = it can). */
+export function lineProblem(r: PhotoRow): string {
+  try { validatePhotoRows([r]); return ""; } catch (e: any) { return String(e.message || e).replace(/^Line 1: /, ""); }
+}
+
+/** The lines that save and print now, and the lines held back with their reason. */
+export function splitForSave(rows: PhotoRow[]): { ok: PhotoRow[]; held: { row: PhotoRow; why: string }[] } {
+  const ok: PhotoRow[] = [], held: { row: PhotoRow; why: string }[] = [];
+  for (const r of rows) { const why = lineProblem(r); if (why) held.push({ row: r, why }); else ok.push(r); }
+  return { ok, held };
+}
+
+export type BillCheck =
+  | { kind: "ok"; goods: number; payable: number }
+  | { kind: "qty-in-packs" | "cost-per-pack"; goods: number; payable: number; pack: number; lines: number };
+/** Goods cost against the supplier's total: out by a box size (e.g. 12) means the quantities are in boxes, or the
+    costs are per box. null when there is nothing to compare. Amounts in rupees. */
+export function billCheck(rows: PhotoRow[], payableText: string): BillCheck | null {
+  const payable = Number(cleanNum(payableText));
+  const fin = rows.filter(r => Number(cleanNum(r.qty)) > 0 && Number(cleanNum(r.cost)) > 0);
+  if (!(payable > 0) || !fin.length) return null;
+  const goods = fin.reduce((n, r) => n + Number(cleanNum(r.qty)) * Number(cleanNum(r.cost)), 0);
+  const close = (a: number, b: number) => Math.abs(a - b) / b <= 0.06;   // GST, freight and rounding sit inside 6%
+  if (close(goods, payable)) return { kind: "ok", goods, payable };
+  const packs = [...new Set(fin.map(r => Number(r.pack) || 1).filter(n => n > 1))];
+  for (const pack of packs) {
+    const of = fin.filter(r => (Number(r.pack) || 1) === pack);
+    const part = of.reduce((n, r) => n + Number(cleanNum(r.qty)) * Number(cleanNum(r.cost)), 0);
+    // only those lines are off: after the fix the whole bill must match
+    if (close(goods + part * (pack - 1), payable)) return { kind: "qty-in-packs", goods, payable, pack, lines: of.length };
+    if (close(goods - part + part / pack, payable)) return { kind: "cost-per-pack", goods, payable, pack, lines: of.length };
+  }
+  return null;
+}
+/** One tap: correct every line the check named. */
+export function applyBillCheck(rows: PhotoRow[], c: BillCheck): PhotoRow[] {
+  if (c.kind === "ok") return rows;
+  return rows.map(r => {
+    if ((Number(r.pack) || 1) !== c.pack || !(Number(cleanNum(r.qty)) > 0) || !(Number(cleanNum(r.cost)) > 0)) return r;
+    if (c.kind === "qty-in-packs") return { ...r, qty: String(Number(cleanNum(r.qty)) * c.pack), stickers: "" };
+    return { ...r, cost: money2(r.cost, c.pack), ...(r.billCost ? { billCost: money2(r.billCost, c.pack) } : {}), rate: "" };
+  });
 }

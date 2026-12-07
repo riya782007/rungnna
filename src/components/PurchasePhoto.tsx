@@ -12,7 +12,7 @@ import { compress, savePhoto } from "../lib/image";
 import { getRule, costCode, type PricingRule } from "../lib/pricing";
 import {
   preparePhotoRows, savePhotoPurchase, validatePhotoRows, pricePhotoRows, applyVendorTerms, repricePhotoRows, suspiciousCosts, restoreBillCosts,
-  autoArticle, autoArticleCount, packsToPieces, piecesInPack, draftLabelProducts, combineRepeatedRows, keepRepeatsApart, byBoxes, unfinishedRow, labelCountFor, lineSignature, isSamePage, nextPageNo, continueSr, readDiscount, readMultiplier, readExtra, applyCosting, spreadExtra, costingOf, type PhotoRow,
+  autoArticle, autoArticleCount, packsToPieces, piecesInPack, repairRows, splitForSave, billCheck, applyBillCheck, draftLabelProducts, combineRepeatedRows, keepRepeatsApart, byBoxes, unfinishedRow, labelCountFor, lineSignature, isSamePage, nextPageNo, continueSr, readDiscount, readMultiplier, readExtra, applyCosting, spreadExtra, costingOf, type PhotoRow,
 } from "../lib/purchase-photo";
 import { applyPhotoQuantities, copyLineBelow, readCount, repeatPhotoCount, stickersPerPacket, type RepeatedCountField } from "../lib/purchase-quantities";
 import { purchaseLabelJobs } from "../lib/purchase-labels";
@@ -97,6 +97,8 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
   const { me } = useApp();
   const money = can(me, "rates");
   const [more, setMore] = useState(false);
+  /** lines held back at the last Approve, with the reason — the rest of the bill was saved and printed */
+  const [held, setHeld] = useState<string[]>([]);
   /* Owner, 24 Oct (voice): "today I thought of giving the rates to a boy — he needn't see what everything costs;
      it should reach him coded". Ticked for "Set selling rates — cost shown only as code": he sets the rates and
      sees each line's cost only as the shop's cost code. */
@@ -583,12 +585,18 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
       await setSetting(rackKey(), rackId);
       // date AND time, so two un-numbered bills on one day never look like the same bill
       const billNoIn = d.billNo.trim() || `EST ${new Date().toLocaleString("en-GB", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }).replace(",", "")}`;
-      const all = continueSr(fillGaps(d.rows, rule0));
+      // bill doctor (purchase-photo.ts): repair every line at once, then hold back only a line that still cannot be
+      // saved — with its reason — and save and print all the others. One line never stops the bill (owner, 7 Dec).
+      const repaired = repairRows(d.rows);
+      const all = continueSr(fillGaps(repaired.rows, rule0));
       set({ supplier: supplierId, rack: rackId, billNo: billNoIn, rows: all });
       // finished lines are saved and printed now; lines with no quantity or cost stay on the screen for later
-      const later = all.filter(unfinishedRow), filled = all.filter(r => !unfinishedRow(r));
+      const split = splitForSave(all.filter(r => !unfinishedRow(r)));
+      const later = [...all.filter(unfinishedRow), ...split.held.map(h => h.row)], filled = split.ok;
+      setHeld(split.held.map(h => `Sr. ${h.row.sr?.trim() || "?"} ${h.row.style || h.row.item}: ${h.why}`));
+      if (repaired.fixes.length) toast("Corrected on all lines: " + repaired.fixes.join(" · "));
       if (lineIdx !== undefined && unfinishedRow(all[lineIdx])) throw new Error(`Sr. ${all[lineIdx].sr || lineIdx + 1} is not finished: type its quantity and cost first`);
-      if (!filled.length) throw new Error("No line is finished yet: type the quantity and cost");
+      if (!filled.length) throw new Error(split.held.length ? "No line can be saved yet — see the reasons above the Approve button" : "No line is finished yet: type the quantity and cost");
       const printSr = lineIdx !== undefined ? (all[lineIdx]?.sr?.trim() || String(lineIdx + 1)) : undefined;
       const D = { ...d, supplier: supplierId, rack: rackId, billNo: billNoIn };
       /* a bill listing the same article twice. Owner, 3 Nov: "lines 9 and 22 were the same article and rate — they
@@ -660,7 +668,7 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
         // the bill stays open with its unfinished lines: finishing them and pressing Print/Approve again saves them
         // as the next page of this same bill (the lines already saved are never saved twice)
         set({ rows: later, warnings: "" });
-        toast(`${filled.length} finished line${filled.length === 1 ? "" : "s"} saved as ${p.no} · ${later.length} unfinished line${later.length === 1 ? " stays" : "s stay"} below to finish`);
+        toast(`${filled.length} line${filled.length === 1 ? "" : "s"} saved as ${p.no} and printing · ${later.length} line${later.length === 1 ? " waits" : "s wait"} below (reason shown above Approve)`);
       } else set({ rows: [], expectTo: undefined, supplier: D.supplier, billNo: "", total: "", discount: "", mult: "", extra: "", warnings: "", photoId: undefined });
       setReviewed(false);
       const queue = await jobsFor(p);
@@ -808,11 +816,14 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
     return gone.length <= 12 ? gone : [];
   }, [d.rows, d.expectTo]);
   const invented = autoArticleCount(d.rows);
-  let total = "—", labelCount = 0, validation = "";
+  let total = "—", labelCount = 0, validation = "", waiting: string[] = [];
   try {
-    const allRows = fillGaps(d.rows, pricing), fin = allRows.filter(r => !unfinishedRow(r));
+    const allRows = fillGaps(repairRows(d.rows).rows, pricing), fin = allRows.filter(r => !unfinishedRow(r));
     if (!fin.length) throw new Error("No line is finished yet: type the quantity and cost");
-    const rows = validatePhotoRows(fin);
+    const parts = splitForSave(fin);
+    waiting = parts.held.map(h => `Sr. ${h.row.sr?.trim() || "?"} ${h.row.style || h.row.item}: ${h.why}`);
+    if (!parts.ok.length) throw new Error(waiting[0] || "No line can be saved yet");
+    const rows = validatePhotoRows(parts.ok);
     total = (rows.reduce((n, r) => n + r.qty * r.cost, 0) / 100).toFixed(2);
     labelCount = labelCountFor(rows);
     if (labelCount > 5000) validation = "More than 5000 labels: reduce stickers or split this purchase into smaller batches.";
@@ -1082,6 +1093,17 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
           onClick={() => { const { rows, changed } = packsToPieces(d.rows); void price(rows, `${changed} pack line${changed === 1 ? "" : "s"} turned into pieces · `); }}>
           Packs → pieces ({d.rows.filter(r => piecesInPack(r) > 0).length} lines)</button>}
         <span>Goods cost ₹{total}</span>
+        {money && (() => {
+          const c = billCheck(fillGaps(repairRows(d.rows).rows, pricing), d.total);
+          if (!c) return null;
+          if (c.kind === "ok") return <span className="pill" title="Goods cost matches the supplier's total (within 6% for GST / freight)">✓ Bill total matches</span>;
+          const r = (n: number) => "₹" + Math.round(n).toLocaleString("en-IN");
+          return <div className="note bad sm" role="alert" style={{ flexBasis: "100%" }}>
+            <b>Bill check:</b> goods {r(c.goods)}, supplier total {r(c.payable)} — {c.kind === "qty-in-packs" ? `quantities on ${c.lines} line${c.lines === 1 ? "" : "s"} look like boxes of ${c.pack}, not pieces.` : `costs on ${c.lines} line${c.lines === 1 ? "" : "s"} look like the price of a box of ${c.pack}, not one piece.`}{" "}
+            <button className="btn p sm" disabled={busy} onClick={() => void price(applyBillCheck(d.rows, c), c.kind === "qty-in-packs" ? `Qty × ${c.pack} on ${c.lines} lines · ` : `Cost ÷ ${c.pack} on ${c.lines} lines · `)}>
+              {c.kind === "qty-in-packs" ? `Qty × ${c.pack} on all ${c.lines} lines` : `Cost ÷ ${c.pack} on all ${c.lines} lines`}</button>
+          </div>;
+        })()}
         <label className="f">Supplier payable ₹<input className="in" inputMode="decimal" value={d.total} onChange={e => set({ total: e.target.value })} /></label></div>
       <BillCosting d={d} busy={busy} onChange={onCosting} />
 
@@ -1120,6 +1142,10 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
         {already.now !== already.labels && <span className="sm">The saved bill has {already.labels} stickers; this screen makes {already.now}. Quantities and stock do not change either way.</span>}
       </div>}
       {!!autoFill.length && <div className="xs mut">Approve fills in by itself — {autoFill.join(" · ")}. Change any of them above if you like.</div>}
+      {(() => { const list = waiting.length ? waiting : held; return !!list.length && <div className="note sm" role="status">
+        <b>{list.length} line{list.length === 1 ? " waits" : "s wait"} — every other line saves and prints now:</b>
+        <ul style={{ margin: "4px 0 0 16px" }}>{list.slice(0, 8).map((w, i) => <li key={i}>{w}</li>)}{list.length > 8 && <li>… {list.length - 8} more</li>}</ul>
+        <span className="xs mut">Correct them later and press Approve again: they save as the next page of the same bill.</span></div>; })()}
       <label className="row"><input type="checkbox" checked={reviewed} onChange={e => setReviewed(e.target.checked)} />
         {d.check?.ok ? "The lines add up to the bill. I checked the highlighted cells and the selling rates." : "I checked quantities, units, costs, selling rates and tax/freight differences."} <span className="xs mut">(optional)</span></label>
       <label className="row"><input type="checkbox" checked={cartonMode} disabled={atShop} onChange={e => { setCartonMode(e.target.checked); setShowCarton(e.target.checked); void setSetting("carton_mode", e.target.checked); }} /> <b>Carton by carton</b> — save the bill, then print each carton's stickers as you open it</label>
