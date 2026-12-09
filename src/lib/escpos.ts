@@ -7,6 +7,7 @@ import { qrAccount, upiLink } from "./upi";
 import { carryBags, bagPayload } from "./bag-labels";
 import type { ReceiptCut } from "./printing";
 import { billItems, billItemsText } from "./itemSummary";
+import { saleLevel } from "./bill-nav";
 
 /* Text-mode bills for the roll printer (owner, 24–25 Nov: "at least four bills to get one right — mental harassment").
    A bill drawn as a picture is 100–400 KB for the printer; on his POS-80 parts of that picture were lost and the rest
@@ -146,8 +147,10 @@ export function slipLines(b: Bill, shop: Shop, slip: { kind: "tag"; n: number } 
   const amt = (v: number) => documentAmount(b, v), d = due(b);
   const head = b.bill_type === "estimate" ? (shop.name || "").split(/\s+/).filter(w => /^[A-Za-z]/.test(w) && !/^(and|co\.?|company)$/i.test(w)).slice(0, 3).map(w => w[0]).join("").toUpperCase() : shop.name;
   const two = (l: string, r: string) => pair(l, r, W).forEach(x => add(x));
-  two(head, slip.kind === "tag" ? "BAG TAG" : "CASH COUNTER");
+  // Owner, 8 Dec 16:53 (voice): "instead of cash counter this will be billing counter", and the slip says retail or wholesale
+  two(head, slip.kind === "tag" ? "BAG TAG" : "BILLING COUNTER");
   add("-".repeat(W));
+  if (slip.kind === "cash") add(saleLevel(b) === "retail" ? "RETAIL" : "WHOLESALE", { bold: true, center: true });
   if (slip.kind === "tag") add(`BAG ${slip.n} OF ${carryBags(b)}`, { big: true, bold: true, center: true });
   wrap(b.party_name || "Walk-in / cash", W).forEach(x => add(x, { bold: true, center: slip.kind === "tag" }));
   if (b.party_phone) add(b.party_phone, { center: slip.kind === "tag" });
@@ -168,7 +171,7 @@ export function slipLines(b: Bill, shop: Shop, slip: { kind: "tag"; n: number } 
 }
 
 /** Lines → printer bytes: initialise, the lines, a QR if asked, blank paper, one cut. */
-export function escpos(lines: Line[], o: { feedMm?: number; cut?: ReceiptCut; qr?: string; qrCaption?: string } = {}): Uint8Array {
+export function escpos(lines: Line[], o: { feedMm?: number; cut?: ReceiptCut; qr?: string; qrCaption?: string; tail?: Line[] } = {}): Uint8Array {
   const bytes: number[] = [ESC, 0x40, ESC, 0x74, 0x00];        // reset; code page 437 (plain ASCII is the same in all)
   const text = (s: string) => { for (const ch of s) bytes.push(ch.charCodeAt(0) & 0x7f); };
   for (const l of lines) {
@@ -189,6 +192,11 @@ export function escpos(lines: Line[], o: { feedMm?: number; cut?: ReceiptCut; qr
     if (o.qrCaption) { text(ascii(o.qrCaption)); bytes.push(0x0a); }
     bytes.push(ESC, 0x61, 0);
   }
+  for (const l of o.tail || []) {                                // a slip joined below (cash slip on the same paper)
+    bytes.push(ESC, 0x61, l.center ? 1 : l.right ? 2 : 0, ESC, 0x45, l.bold ? 1 : 0, GS, 0x21, l.big ? 0x11 : 0x00);
+    text(l.t); bytes.push(0x0a);
+  }
+  bytes.push(GS, 0x21, 0, ESC, 0x45, 0, ESC, 0x61, 0);
   const feed = Math.max(0, Math.round((o.feedMm ?? 25) / 0.125));          // dots (8 per mm)
   for (let left = feed; left > 0; left -= 255) bytes.push(ESC, 0x4a, Math.min(255, left));
   if (o.cut !== "manual") bytes.push(GS, 0x56, o.cut === "full" ? 0x00 : 0x01);
@@ -196,12 +204,20 @@ export function escpos(lines: Line[], o: { feedMm?: number; cut?: ReceiptCut; qr
 }
 
 /** The whole job for one bill: the bill, then each slip, every one cut on its own — one printer job, in order. */
-export function billJob(b: Bill, shop: Shop, o: { width: 80 | 58; feedMm: number; cut: ReceiptCut; slips?: ({ kind: "tag"; n: number } | { kind: "cash" })[] }): Uint8Array {
+/* Owner, 8 Dec 17:07 (voice + photo of four cash slips): "all the bills made the whole day — the top is empty".
+   Every cut leaves the paper between the print head and the cutter blank at the top of the next piece (about 5 cm on
+   his printer), plus the blank fed after it. A cash slip cut on its own was 4 cm of print on 13 cm of paper. With
+   "joined" (the default, Settings › Printing) the cash slip prints on the bill's own paper below a tear line, and
+   the job has one cut less. Bag tags stay separate pieces — they are stuck on the bags. */
+export const TEAR_LINE = "- - - - - - tear here / yahan se phaadein - - - - - -";
+export function billJob(b: Bill, shop: Shop, o: { width: 80 | 58; feedMm: number; cut: ReceiptCut; slips?: ({ kind: "tag"; n: number } | { kind: "cash" })[]; joinCash?: boolean }): Uint8Array {
   const W = o.width === 58 ? 32 : 48;
   const d = due(b), money = b.bill_type !== "challan" && b.bill_type !== "return";
   const payTo = money && d > 0 ? qrAccount(b, shop) : undefined;
-  const parts = [escpos(receiptLines(b, shop, W), { feedMm: o.feedMm, cut: o.cut, ...(payTo ? { qr: upiLink(payTo, shop.name, d, b.no), qrCaption: `Scan to pay ${documentAmount(b, d)} - UPI: ${payTo.upi}` } : {}) })];
-  for (const s of o.slips || []) parts.push(escpos(slipLines(b, shop, s, W), { feedMm: o.feedMm, cut: o.cut, ...(s.kind === "tag" ? { qr: bagPayload({ billId: b.id, number: s.n }) } : {}) }));
+  const joined = !!o.joinCash && (o.slips || []).some(s => s.kind === "cash");
+  const tail: Line[] = joined ? [{ t: "" }, { t: ascii(TEAR_LINE).slice(0, W), center: true }, { t: "" }, ...slipLines(b, shop, { kind: "cash" }, W)] : [];
+  const parts = [escpos(receiptLines(b, shop, W), { feedMm: o.feedMm, cut: o.cut, tail, ...(payTo ? { qr: upiLink(payTo, shop.name, d, b.no), qrCaption: `Scan to pay ${documentAmount(b, d)} - UPI: ${payTo.upi}` } : {}) })];
+  for (const s of (o.slips || []).filter(s => !(joined && s.kind === "cash"))) parts.push(escpos(slipLines(b, shop, s, W), { feedMm: o.feedMm, cut: o.cut, ...(s.kind === "tag" ? { qr: bagPayload({ billId: b.id, number: s.n }) } : {}) }));
   const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let at = 0;
   for (const p of parts) { all.set(p, at); at += p.length; }
   return all;

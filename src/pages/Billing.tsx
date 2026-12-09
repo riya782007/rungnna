@@ -3,7 +3,7 @@ import { sendToFloors, listPicks, ticketLeft, floorName } from "../lib/picking";
 import { SpeakText } from "../components/Voice";
 import { saveFollow } from "../lib/followup";
 import { rupees } from "../lib/format";
-import { balances } from "../lib/ledger";
+import { partyBalance } from "../lib/ledger";
 import { companyKindNow, typeForCompany, estimatesOnly } from "../lib/scope";
 import { upiAccounts, qrAccount, NO_QR, type UpiAccount } from "../lib/upi";
 import { askText } from "../components/AskHost";
@@ -330,7 +330,8 @@ export default function Billing({ args }: { args: string[] }) {
       setB(restored ? usualOn({ ...restored, items: mergeBillLines(restored.items) }, s) : withEstimateDiscount(newBill(me?.id || "", s, want), s));
     })();
   }, [args[0]]);
-  useEffect(() => { if (b && !b.no) setSetting(draftKey, { ...b, selected_box: box }); }, [b, box]);
+  // the open bill is kept for a reload/crash — written 0.4 s after the last change, not on every key (owner, 8 Dec: lag)
+  useEffect(() => { if (!b || b.no) return; const snap = { ...b, selected_box: box }; const t = setTimeout(() => void setSetting(draftKey, snap), 400); return () => clearTimeout(t); }, [b, box]);
   useEffect(() => { if (!b) return; (async () => {
     const cc = await counterCode(); const n = (await getSetting<number>(`seq_${seriesOf(b.bill_type)}_${fy()}_${cc}`, 0)) + 1;
     setNextNo(`${seriesOf(b.bill_type)}/${fy().slice(0, 2)}${cc}${String(n).padStart(4, "0")}`);
@@ -652,7 +653,7 @@ export default function Billing({ args }: { args: string[] }) {
     const unpaid = t.net - (t.advance || 0) - (t.payments || []).reduce((a, p) => a + (p.mode === "credit" ? 0 : p.amount), 0);
     if (t.party_id && unpaid > 100 && t.bill_type !== "return" && !can(me, "billing.discount_over") && (await db.bills.get(t.id))?.status !== "final") {
       const party = await db.parties.get(t.party_id);
-      const owed = (await balances()).get(t.party_id) || 0;
+      const owed = await partyBalance(t.party_id);
       const lim = party?.credit_limit || 200000_00;
       const old = owed > 0 ? await db.bills.where("party_id").equals(t.party_id).filter(x => !x.deleted && x.status === "final" && x.bill_type !== "return" && Date.now() - Date.parse(x.at) > 45 * 86400000).count() : 0;
       const why = owed + unpaid > lim ? `${rupees(owed)} already due + ${rupees(unpaid)} on this bill is over the ${rupees(lim)} credit limit` : old && owed > 0 ? `${rupees(owed)} is due, with bills older than 45 days` : "";
@@ -1327,7 +1328,7 @@ function PickStatus({ billId }: { billId: string }) {
 
 /* The customer's old balance on this bill: shown here, printed only when ticked (owner, 15 Nov). */
 function OldBalance({ bill, shop, onChange }: { bill: Bill; shop: Shop; onChange: (add: boolean) => void }) {
-  const owed = useLiveQuery(() => balances().then(m => m.get(bill.party_id!) || 0), [bill.party_id], 0);
+  const owed = useLiveQuery(() => partyBalance(bill.party_id), [bill.party_id], 0);
   const add = bill.prev_due !== 0;
   useEffect(() => { if (bill.prev_due === undefined && bill.status !== "final" && !shop.old_balance_on_bill) onChange(false); }, [bill.id, bill.party_id]);
   if (!owed || bill.status === "final") return null;

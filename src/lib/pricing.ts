@@ -252,3 +252,20 @@ export function priceFromCost(costPaise: number, rule: PricingRule, pack = 1, ty
     cost_code: costCode(costPaise, rule, pack, type), // encrypted code for the label
   };
 }
+
+/* Owner, 7 Dec 18:48 + 9 Dec 13:15 (voice): "the margin % should be right there in the label section, to change by
+   hand", and a bill of one supplier's goods printed at the wrong % — the labels were wasted. The % is shown and can be
+   changed on the screen that prints: Labels and the bill reader (one % for the whole bill, every line). */
+/** The rule's margin as a plain "+N%" (×2.5 → 150). */
+export function marginPct(rule: PricingRule): number {
+  const m = rule.margin;
+  const pct = m.mode === "percent" ? m.percent : m.mode === "multiply" ? (m.factor - 1) * 100 : (1 / (m.factor || 1) - 1) * 100;
+  return Math.round(pct * 100) / 100;
+}
+/** The shop rule with a different margin % (rounding, code word and even rates unchanged). No % → the rule itself. */
+export function withMargin(rule: PricingRule, pct?: number | string | null): PricingRule {
+  const n = typeof pct === "string" ? (pct.trim() === "" ? NaN : Number(pct)) : pct ?? NaN;
+  if (!Number.isFinite(n) || n < -90 || n > 2000) return rule;
+  if (Math.abs(n - marginPct(rule)) < 1e-9) return rule;
+  return { ...rule, margin: { ...rule.margin, mode: "percent", percent: n } };
+}

@@ -9,7 +9,7 @@ import { Camera, Plus, Trash2 } from "lucide-react";
 import { db, put, uid, now, getSetting, setSetting, type Product, type Purchase } from "../lib/db";
 import { api, blobToB64 } from "../lib/ai";
 import { compress, savePhoto } from "../lib/image";
-import { getRule, costCode, type PricingRule } from "../lib/pricing";
+import { getRule, costCode, marginPct, withMargin, type PricingRule } from "../lib/pricing";
 import {
   preparePhotoRows, savePhotoPurchase, validatePhotoRows, pricePhotoRows, applyVendorTerms, repricePhotoRows, suspiciousCosts, restoreBillCosts,
   autoArticle, autoArticleCount, packsToPieces, piecesInPack, repairRows, splitForSave, billCheck, applyBillCheck, draftLabelProducts, combineRepeatedRows, keepRepeatsApart, byBoxes, unfinishedRow, labelCountFor, lineSignature, isSamePage, nextPageNo, continueSr, readDiscount, readMultiplier, readExtra, applyCosting, spreadExtra, costingOf, type PhotoRow,
@@ -64,7 +64,9 @@ type Draft = { store: string; rows: PhotoRow[]; supplier: string; billNo: string
   autoBillNo?: boolean;  // the bill printed no number; one was made from its date and total
   /** the last Sr. the bill's pages should reach, from the lines the AI counted (owner, 29 Oct: "18 lines, it read
       16" — the two at the end were not named anywhere, so nothing said which were missing) */
-  expectTo?: number };
+  expectTo?: number;
+  /** this bill's margin %, when it is not the shop rule's (owner, 9 Dec: one % for the whole bill, shown before Approve) */
+  margin?: string };
 
 /* "Take photo" from anywhere (the AI strip on every Stock tab) opens this reader's camera: directly when the reader
    is in a box of its own (`camera`), or by event when it is already on the page (Labels, Stock in). */
@@ -251,12 +253,15 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
   const [perPacket, setPerPacket] = useState("1");
   const [packetDefault, setPacketDefault] = useState("1"), [bulkPack, setBulkPack] = useState("1"), [bulkQty, setBulkQty] = useState(""), [bulkRef, setBulkRef] = useState("");
   const [rememberPack, setRememberPack] = useState(true), [quantityNote, setQuantityNote] = useState("");
-  const [pricing, setPricing] = useState<PricingRule | null>(null);
+  const [pricing, setPricing] = useState<PricingRule | null>(null);      // the rule this bill prices with (its own % if set)
+  const [shopRule, setShopRule] = useState<PricingRule | null>(null);
   const [atShop, setAtShop] = useState(isPhoneLike());
   const [toolsOpen, setToolsOpen] = useState(false);
-  const [already, setAlready] = useState<{ p: Purchase; labels: number; lines: number; now: number; rows: ReturnType<typeof validatePhotoRows> } | null>(null);
+  /* pages: the saved pages that hold the lines on this screen, each cut down to those lines (owner, 9 Dec 13:15:
+     "I reprinted the second page and it printed from the first") */
+  const [already, setAlready] = useState<{ p: Purchase; pages: Purchase[]; labels: number; lines: number; now: number; repriced: number; rows: ReturnType<typeof validatePhotoRows> } | null>(null);
   const shopQueue = useShopQueue();
-  useEffect(() => { if (!pricing) void getRule().then(setPricing).catch(() => {}); }, []);
+  useEffect(() => { if (!pricing) void getRule().then(r => { setShopRule(r); setPricing(r); }).catch(() => {}); }, []);
   const onCosting = (patch: { mult?: string; discount?: string; extra?: string }) => {
     const next = { ...d, ...patch };
     if (("mult" in patch && patch.mult !== d.mult) || ("discount" in patch && patch.discount !== d.discount)) {
@@ -293,7 +298,7 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
 
   useEffect(() => { void Promise.all([getSetting<Draft | null>("purchase_photo_draft", null), getSetting<string>("purchase_label_pack", "1"), getRule()]).then(async ([old, pack, rule]) => {
     const value = /^\d+$/.test(String(pack)) && Number(pack) > 0 && Number(pack) <= 10000 ? String(pack) : "1";
-    setPacketDefault(value); setBulkPack(value); setPricing(rule);
+    setPacketDefault(value); setBulkPack(value); setShopRule(rule); setPricing(withMargin(rule, old?.store === currentStore() ? old.margin : undefined));
     if (old?.store === currentStore()) setD({ ...old, rows: await preparePhotoRows(old.rows, old.supplier, value) });
     setReady(true);
   }).catch(e => { setError(e.message || "Could not restore the purchase draft"); setReady(true); }); }, []);
@@ -335,6 +340,9 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
 
   /* the two "apply" buttons confirm in green that they did something (owner, 18 Oct) */
   const [done, setDone] = useState<{ pricing?: string; pricingSig?: string; terms?: string }>({});
+  const marginRef = useRef(d.margin); marginRef.current = d.margin;
+  /** the shop rule with this bill's own margin %, if one was typed */
+  const ruleNow = async () => { const r = await getRule(); setShopRule(r); return withMargin(r, marginRef.current); };
   const set = (patch: Partial<Draft>) => { setReviewed(false); if (patch.rows) setError(""); setD(x => ({ ...x, ...patch, ...(patch.rows && !("check" in patch) ? { check: undefined } : {}) })); };
   // a line with no item yet takes the item of the line above as soon as anything else is typed on it (owner, 29 Oct)
   const row = (i: number, key: Field, raw: string) => {
@@ -447,7 +455,7 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
       if (files.length > 1) toast(`Reading ${files.length} pages…`);
       for (let at = 0; at < files.length; at += 1) {
         const { out, proofNotes, part } = await results[at];
-        const rule = await getRule(); setPricing(rule);
+        const rule = await ruleNow(); setPricing(rule);
         const text = (v: unknown) => (typeof v === "string" || typeof v === "number" ? String(v) : "");
         const raw = out.rows.map((r: any) => ({
           item: text(r.item), style: text(r.style), color: text(r.color), unit: text(r.unit) || "PCS",
@@ -514,9 +522,10 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
 
   /* the two "apply" buttons say plainly, in green, that they did something (owner, 18 Oct) */
   const costSig = (rows: PhotoRow[]) => rows.map(r => r.cost + "|" + r.unit).join(";");
-  const price = async (rowsIn = d.rows, note = "") => {
+  const price = async (rowsIn = d.rows, note = "", margin?: string) => {
     try {
-      const rule = await getRule(); setPricing(rule);
+      if (margin !== undefined) marginRef.current = margin;
+      const rule = await ruleNow(); setPricing(rule);
       // fill any still-blank article the same way the bill reader does, so a hand-typed line
       // behaves exactly like a read one
       const { rows, priced } = repricePhotoRows(autoArticle(rowsIn), rule);
@@ -572,7 +581,7 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
     let savedPurchase: Purchase | null = null;
     try {
       // fill in what was left blank, so the stickers print
-      const rule0 = await getRule();
+      const rule0 = await ruleNow();
       let supplierId = d.supplier;
       if (!supplierId) {
         const name = (d.supplierName || "").trim().toUpperCase();
@@ -613,7 +622,7 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
       }
       const cst = costingOf({ mult: d.mult, less: d.discount, extra: d.extra }), pct = cst.less;
       const rows = await preparePhotoRows(cst.extra ? spreadExtra(lines, cst.extra) : lines, D.supplier, packetDefault);
-      const rule = await getRule(), current = await loadLabelCfg();
+      const rule = await ruleNow(), current = await loadLabelCfg();
       const checked = validatePhotoRows(rows), products = draftLabelProducts(rows, by, rule, rows.length);
       const preflight = checked.flatMap((r, i) => {
         const copies = r.print_qty ?? Math.ceil(r.qty / r.pack);
@@ -629,10 +638,14 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
       const savedKey = (l: { style: string; color?: string; qty: number }) => [l.style.trim().toUpperCase(), (l.color || "").trim().toUpperCase(), l.qty].join("|");
       const have = new Set(pages.flatMap(x => x.items).map(savedKey));
       const freshIdx = checked.map((r, i) => (have.has(savedKey(r)) ? -1 : i)).filter(i => i >= 0);
-      const before = pages.length && !freshIdx.length ? pages[pages.length - 1] : undefined;
-      if (before) {
-        const queue = await jobsFor(before);
-        setAlready({ p: before, labels: expandJobs(queue).length, lines: checked.length, now: labelCountFor(checked), rows: checked });
+      if (pages.length && !freshIdx.length) {
+        const screen = new Set(checked.map(savedKey));
+        const hit = [...pages].sort((x, z) => x.at.localeCompare(z.at)).filter(x => x.items.some(l => screen.has(savedKey(l))))
+          .map(x => ({ ...x, items: x.items.filter(l => screen.has(savedKey(l))) }));
+        const queue = (await Promise.all(hit.map(jobsFor))).flat();
+        const byKey = new Map(checked.map(r => [savedKey(r), r]));
+        const repriced = hit.flatMap(x => x.items).filter(l => { const r = byKey.get(savedKey(l)); return !!r && r.rate !== l.rate; }).length;
+        setAlready({ p: hit[0], pages: hit, labels: expandJobs(queue).length, lines: checked.length, now: labelCountFor(checked), repriced, rows: checked });
         setTimeout(() => document.querySelector(".already-saved")?.scrollIntoView({ block: "center", behavior: "smooth" }), 60);
         return;
       }
@@ -1112,7 +1125,7 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
         {d.rows.some(r => r.billCost && r.billCost !== r.cost) && <> <button className="linkbtn" onClick={() => { set({ rows: restoreBillCosts(d.rows) }); setDone({}); }}>Put the bill's costs back</button></>}
       </div>}
       {done.pricing && done.pricingSig === costSig(d.rows) && <div className="note ok applied-note sm" role="status">✓ {done.pricing}</div>}
-      {pricing && <div className="row sm"><span>Pricing: {pricing.margin.mode === "percent" ? `+${pricing.margin.percent}%` : `${pricing.margin.mode === "divide" ? "÷" : "×"}${pricing.margin.factor}`} · round ₹{pricing.margin.round_to} {pricing.margin.round_dir}</span><a href="#/settings/prices">Pricing settings</a></div>}
+      {pricing && shopRule && <MarginRow rule={pricing} shop={shopRule} disabled={busy} onChange={pct => { const v = pct === null ? undefined : String(pct); set({ margin: v }); void price(d.rows, `Margin ${pct === null ? "back to the shop rule" : "+" + pct + "% on this bill"} · `, v ?? ""); }} />}
       </>}
 
 
@@ -1125,21 +1138,32 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
       {/* Owner, 29 Oct (video): "it says all 13 lines are saved, nothing printed — tell me where it went". The answer and
           the next step sit right above the Approve button, in big type. */}
       {already && <div className="note bad stack already-saved" role="alert" style={{ gap: 8 }}>
-        <b style={{ fontSize: 17 }}>This bill is already saved: {already.p.no}{already.p.supplier_bill ? ` · bill ${already.p.supplier_bill}` : ""} · {new Date(already.p.at).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}. Its stock is already in.</b>
+        <b style={{ fontSize: 17 }}>These {already.lines} lines are already saved: {already.pages.map(x => x.no + (x.supplier_bill ? ` (bill ${x.supplier_bill})` : "")).join(", ")} · {new Date(already.p.at).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}. Their stock is already in.</b>
         <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-          {already.now !== already.labels && already.now > 0 && <button className="btn p" disabled={printer.busy} onClick={async () => {
-            /* the saved bill's stickers were made with other boxes (e.g. 1 per piece): take this reading's boxes and
-               sticker counts for the same lines — quantities and stock stay exactly as saved */
+          {(already.now !== already.labels || already.repriced > 0) && already.now > 0 && <button className="btn p" disabled={printer.busy} onClick={async () => {
+            /* Take this screen's boxes, sticker counts and selling rates for the same lines and print them — quantities
+               and stock stay exactly as saved. Owner, 9 Dec 13:15: stickers printed at the wrong % are put right here:
+               change the % above, then this button corrects the saved rates (bill and products) and prints again. */
             const key = (l: { style: string; color?: string; qty: number }) => [l.style.trim().toUpperCase(), (l.color || "").trim().toUpperCase(), l.qty].join("|");
             const byKey = new Map(already.rows.map(r => [key(r), r]));
-            const p = { ...already.p, items: already.p.items.map(l => { const r = byKey.get(key(l)); if (!r) return l; const { print_qty: _q, ...rest } = l; return { ...rest, label_pack: r.pack, ...(r.print_qty !== undefined ? { print_qty: r.print_qty } : {}), ...(r.sr?.trim() ? { bill_sr: r.sr.trim() } : {}) }; }), updated_at: now() };
-            try { await put("purchases", p); const q = await jobsFor(p); setSaved(p); setJobs(q); setAlready(null); set({ rows: [], expectTo: undefined, billNo: "", total: "", discount: "", mult: "", extra: "", warnings: "", check: undefined, photoId: undefined }); await sendToPrinter(q, true); }
-            catch (e: any) { setError(e.message); }
-          }}>Print {already.now} stickers as on this screen</button>}
-          <button className={"btn" + (already.now === already.labels ? " p" : "")} disabled={printer.busy} onClick={async () => { const q = await jobsFor(already.p); setSaved(already.p); setJobs(q); setAlready(null); try { await sendToPrinter(q, true); } catch (e: any) { setError(e.message); } }}>Print its {already.labels} saved stickers</button>
-          <button className="btn" onClick={() => { set({ rows: [], expectTo: undefined, billNo: "", total: "", discount: "", mult: "", extra: "", warnings: "", check: undefined, photoId: undefined }); setAlready(null); }}>Clear — next bill</button>
+            try {
+              const fixed: Purchase[] = [];
+              for (const shown of already.pages) {
+                const page = await db.purchases.get(shown.id); if (!page) continue;
+                const items = page.items.map(l => { const r = byKey.get(key(l)); if (!r) return l; const { print_qty: _q, ...rest } = l; return { ...rest, rate: r.rate, label_pack: r.pack, ...(r.print_qty !== undefined ? { print_qty: r.print_qty } : {}), ...(r.sr?.trim() ? { bill_sr: r.sr.trim() } : {}) }; });
+                await put("purchases", { ...page, items, updated_at: now() });
+                for (const l of items) { const r = byKey.get(key(l)); const prod = r && await db.products.get(l.product_id);
+                  if (r && prod && prod.rate !== r.rate) await put("products", { ...prod, rate: r.rate, price_locked: 1, ...(pricing && prod.cost ? { cost_code: costCode(prod.cost, pricing, prod.pack || 1, prod.type || "PCS") } : {}), updated_at: now() }); }
+                fixed.push({ ...page, items: items.filter(l => byKey.has(key(l))) });
+              }
+              const q = (await Promise.all(fixed.map(jobsFor))).flat();
+              setSaved(fixed[0]); setJobs(q); setAlready(null); set({ rows: [], expectTo: undefined, billNo: "", total: "", discount: "", mult: "", extra: "", warnings: "", check: undefined, photoId: undefined }); await sendToPrinter(q, true);
+            } catch (e: any) { setError(e.message); }
+          }}>Print {already.now} stickers as on this screen{already.repriced ? ` (new rate on ${already.repriced} line${already.repriced === 1 ? "" : "s"}${pricing ? `, +${marginPct(pricing)}%` : ""})` : ""}</button>}
+          <button className={"btn" + (already.now === already.labels && !already.repriced ? " p" : "")} disabled={printer.busy} onClick={async () => { try { const q = (await Promise.all(already.pages.map(jobsFor))).flat(); setSaved(already.p); setJobs(q); setAlready(null); await sendToPrinter(q, true); } catch (e: any) { setError(e.message); } }}>Print the {already.labels} saved stickers of these lines</button>
+          <button className="btn" onClick={() => { set({ rows: [], expectTo: undefined, billNo: "", total: "", discount: "", mult: "", extra: "", warnings: "", check: undefined, photoId: undefined, margin: undefined }); marginRef.current = undefined; if (shopRule) setPricing(shopRule); setAlready(null); }}>Clear — next bill</button>
         </div>
-        {already.now !== already.labels && <span className="sm">The saved bill has {already.labels} stickers; this screen makes {already.now}. Quantities and stock do not change either way.</span>}
+        <span className="sm">Only the lines on this screen print — delete the lines you don't want before pressing.{already.now !== already.labels ? ` The saved lines have ${already.labels} stickers; this screen makes ${already.now}.` : ""}{already.repriced ? ` ${already.repriced} line${already.repriced === 1 ? " has" : "s have"} a different selling rate on this screen than saved.` : ""} Quantities and stock do not change.</span>
       </div>}
       {!!autoFill.length && <div className="xs mut">Approve fills in by itself — {autoFill.join(" · ")}. Change any of them above if you like.</div>}
       {(() => { const list = waiting.length ? waiting : held; return !!list.length && <div className="note sm" role="status">
@@ -1152,7 +1176,7 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
       <label className="row"><input type="checkbox" checked={atShop} onChange={e => setAtShop(e.target.checked)} /> Print the stickers at the shop computer (not here)</label>
       <button className={"btn" + (ready4 ? " p" : "")} disabled={busy || !!photoUploads.size} onClick={() => { if (!ready4) { toast("To approve: " + (missing.join(" · ") || "wait a moment"), true); return; } void approve(); }}>
         {busy ? "Working…" : (() => { const left = d.rows.filter(unfinishedRow).length, n = d.rows.length - left;
-          return `Approve: draft ${n} product${n === 1 ? "" : "s"}${labelCount ? ` & print ${labelCount} label${labelCount === 1 ? "" : "s"}` : " & save purchase"}${left ? ` · ${left} unfinished wait` : ""}`; })()}
+          return `Approve${pricing ? ` at +${marginPct(pricing)}%` : ""}: draft ${n} product${n === 1 ? "" : "s"}${labelCount ? ` & print ${labelCount} label${labelCount === 1 ? "" : "s"}` : " & save purchase"}${left ? ` · ${left} unfinished wait` : ""}`; })()}
       </button>
       {!busy && !!missing.length && <div className="sm bad-text" role="status">To approve: {missing.join(" · ")}</div>}
       </div>
@@ -1161,6 +1185,21 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
     {error && <div className="note warn" role="alert" style={{ whiteSpace: "pre-line" }}>{error}</div>}
     {printer.panel}
   </section>;
+}
+
+/* The margin this bill prices with, in big type above the lines, changeable for the whole bill in one go
+   (owner, 9 Dec 13:15: a bill printed at the wrong % and the stickers were wasted — "show the % before printing"). */
+export function MarginRow({ rule, shop, disabled, onChange }: { rule: PricingRule; shop: PricingRule; disabled?: boolean; onChange: (pct: number | null) => void }) {
+  const pct = marginPct(rule), shopPct = marginPct(shop), own = Math.abs(pct - shopPct) > 1e-9;
+  const [text, setText] = useState(String(pct));
+  useEffect(() => setText(String(pct)), [pct]);
+  const apply = () => { const n = Number(text); if (text.trim() === "" || !Number.isFinite(n) || n < -90 || n > 2000) { setText(String(pct)); return; } if (Math.abs(n - pct) > 1e-9) onChange(Math.abs(n - shopPct) < 1e-9 ? null : n); };
+  return <div className={"row margin-row" + (own ? " own" : "")} role="group" aria-label="Margin on this bill">
+    <b>Margin on this bill: +</b>
+    <input className="in mono" style={{ width: 80 }} inputMode="decimal" value={text} disabled={disabled} aria-label="Margin %"
+      onChange={e => setText(e.target.value.replace(/[^0-9.\-]/g, ""))} onBlur={apply} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); apply(); } }} /><b>%</b>
+    <span className="sm">{own ? <>applies to every line of this bill · shop rule is +{shopPct}% <button type="button" className="btn sm" disabled={disabled} onClick={() => onChange(null)}>Use shop +{shopPct}%</button></> : <>shop rule · round ₹{rule.margin.round_to} {rule.margin.round_dir} · <a href="#/settings/prices">Pricing settings</a></>}</span>
+  </div>;
 }
 
 /* Change one field on every line, or only on the ticked lines, in one go (owner, 21/10):

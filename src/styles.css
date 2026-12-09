@@ -342,6 +342,15 @@ tr.click{cursor:pointer}tr.click:hover td{background:var(--bg)}
 .inv.slip .slip-amt{display:flex;justify-content:space-between;gap:8px}
 .inv.slip .slip-collect{display:flex;justify-content:space-between;gap:8px;font:800 20px/1.2 Arial,Helvetica,sans-serif;border-block:2px solid #000;padding:4px 0;margin-top:5px}
 .inv.slip .slip-qr{display:block;width:24mm;height:24mm;margin:6px auto 0}.inv.slip .slip-qr svg{width:100%;height:100%;display:block}
+/* cash slip joined below the bill (owner, 8 Dec: no separate cut, no blank top) */
+.inv .slip-joined{font-size:12px;line-height:1.3;margin-top:4mm}.inv .slip-joined>*+*{margin-top:3px}
+.inv .slip-joined .slip-tear{text-align:center;font-size:9px;letter-spacing:.5px;margin-bottom:3mm;white-space:nowrap;overflow:hidden}
+.inv .slip-joined .slip-head{display:flex;justify-content:space-between;gap:6px;font-weight:800;border-bottom:1px dashed #000;padding-bottom:3px}
+.inv .slip-joined .slip-name{font:800 18px/1.2 Arial,Helvetica,sans-serif;text-align:center;overflow-wrap:anywhere;margin-top:6px}
+.inv .slip-joined .slip-c{text-align:center;font-weight:600}
+.inv .slip-joined .slip-row{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 8px}
+.inv .slip-joined .slip-amt{display:flex;justify-content:space-between;gap:8px}
+.inv .slip-joined .slip-collect{display:flex;justify-content:space-between;gap:8px;font:800 20px/1.2 Arial,Helvetica,sans-serif;border-block:2px solid #000;padding:4px 0;margin-top:5px}
 .inv.narrow.slip{font-size:11px}
 .inv.narrow.slip .slip-big{font-size:21px}
 .inv.narrow.slip :is(.slip-name,.slip-collect){font-size:16px}
@@ -1577,3 +1586,8 @@ button.nav{border:0;background:none;font:inherit;cursor:pointer;width:100%;text-
 .photo-crop-box{position:absolute;pointer-events:none;border:2px solid white;box-shadow:0 0 0 100vmax rgb(0 0 0 / 50%)}
 .photo-stage{background:#111;border-radius:10px;min-height:240px;display:grid;place-items:center;overflow:hidden;touch-action:pan-y pinch-zoom}
 .photo-stage img{display:block;max-width:100%;max-height:60vh;object-fit:contain;user-select:none}
+
+/* margin % on the screen that prints stickers (owner, 9 Dec) */
+.margin-row{gap:6px;flex-wrap:wrap;align-items:center;padding:6px 8px;border:1px solid var(--line,#ddd);border-radius:8px}
+.margin-row.own{border-color:#c77700;background:#fff6e5}
+.lf-margin.own input{background:#fff6e5;border-color:#c77700}

@@ -101,6 +101,19 @@ export async function balances(): Promise<Map<string, number>> {
   return m;
 }
 
+/* One party's balance, the same sum as balances() but read through the party_id index — the bill screen asked for
+   balances() (every party, bill and receipt in the shop) on every bill change and every sync, even for walk-in
+   bills (owner, 8 Dec 11:40 / 12:21: "it's lagging"). */
+export async function partyBalance(id?: string): Promise<number> {
+  if (!id) return 0;
+  const [party, all, rcpts] = await Promise.all([db.parties.get(id), db.bills.where("party_id").equals(id).toArray(), db.receipts.where("party_id").equals(id).toArray()]);
+  let bal = party?.opening_balance || 0;
+  all.filter(creditNote).forEach(c => { bal -= c.net - c.paid; });
+  all.filter(counted).forEach(b => { bal += b.net - b.advance - b.payments.filter(p => p.mode !== "credit" && !fromReceipt(p)).reduce((a, p) => a + p.amount, 0); });
+  rcpts.filter(r => inStore(r) && !r.deleted).forEach(r => { bal -= visibleAmount(r); });
+  return bal;
+}
+
 /* A statement for a date range: everything before `from` folds into one opening line. Dates are YYYY-MM-DD (local). */
 export function statementRange(entries: Entry[], from: string, to: string): { opening: number; rows: Entry[]; closing: number; debit: number; credit: number } {
   const day = (e: Entry) => (e.kind === "opening" ? "0000" : localDay(e.at));

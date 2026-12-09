@@ -3,7 +3,8 @@ import { qrAccount, upiLink } from "../lib/upi";
 import { bagPayload, carryBags } from "../lib/bag-labels";
 import { getSetting } from "../lib/db";
 import { usePrintJob, receiptFeed, receiptCut, slipFeed, DEFAULT_RECEIPT_FEED, textBills, directPrinter, guessPrinter, type ReceiptCut } from "../lib/printing";
-import { billJob } from "../lib/escpos";
+import { billJob, TEAR_LINE } from "../lib/escpos";
+import { saleLevel } from "../lib/bill-nav";
 import { billItems, billItemsText } from "../lib/itemSummary";
 import { createPortal } from "react-dom";
 import type { Bill } from "../lib/db";
@@ -38,7 +39,7 @@ export function inWords(paise: number) {
 /* GST rule 48: a tax invoice for goods is made out in triplicate. Each printed copy says which one it is. */
 export const COPY_NAMES = ["ORIGINAL FOR RECIPIENT", "DUPLICATE FOR TRANSPORTER", "TRIPLICATE FOR SUPPLIER"];
 
-export function InvoiceSheet({ b, shop, format, copy, feed = 0 }: { b: Bill; shop: Shop; format: PrintFormat; copy?: string; feed?: number }) {
+export function InvoiceSheet({ b, shop, format, copy, feed = 0, after }: { b: Bill; shop: Shop; format: PrintFormat; copy?: string; feed?: number; after?: ReactNode }) {
   const billAmount = (value: number) => documentAmount(b, value);
   const d = due(b);
   const money = b.bill_type !== "challan" && b.bill_type !== "return"; // no "pay now" on a challan or credit note
@@ -142,6 +143,7 @@ export function InvoiceSheet({ b, shop, format, copy, feed = 0 }: { b: Bill; sho
           supplier's signature line, which CGST Rule 46 requires; its terms come from Settings. */}
       {taxDoc && <div className="inv-terms">{shop.terms}<span>For {shop.name}{!thermal ? <><br /><br />Authorised signatory</> : null}</span></div>}
       {/* blank paper so the last line has come out past the tear bar / cutter (Settings › Printing) */}
+      {after}
       {thermal && feed > 0 && <FeedTail mm={feed} />}
     </div>
   );
@@ -169,7 +171,9 @@ export function PrintBill(props: { b: Bill; shop: Shop; format: PrintFormat; onD
   const [feed, setFeed] = useState<number | null>(null);
   const [cut, setCut] = useState<ReceiptCut>("partial");
   const [asText, setAsText] = useState<boolean | null>(null);
+  const [joinCash, setJoinCash] = useState(true);
   useEffect(() => {
+    getSetting<boolean>("cash_slip_joined", true).then(v => setJoinCash(v !== false)).catch(() => {});
     getSetting<number>("invoice_copies", 1).then(n => setCopies(Number(n) || 1)).catch(() => setCopies(1));
     Promise.all([getSetting<number>("receipt_feed", DEFAULT_RECEIPT_FEED), getSetting("receipt_cut", "partial")])
       .then(([n, c]) => { setCut(receiptCut(c)); setFeed(slipFeed(receiptFeed(n), receiptCut(c))); }).catch(() => setFeed(DEFAULT_RECEIPT_FEED));
@@ -182,18 +186,22 @@ export function PrintBill(props: { b: Bill; shop: Shop; format: PrintFormat; onD
     void (async () => {
     if (roll && desk?.rawPrint && desk?.printers && !directPrinter("bill")) await guessPrinter("bill", desk);
     if (!roll || !textBills()) { setAsText(false); return; }
+    const joinNow = await getSetting<boolean>("cash_slip_joined", true).then(v => v !== false).catch(() => true);
     setAsText(true);
-    const data = billJob(props.b, props.shop, { width: props.format === "58mm" ? 58 : 80, feedMm: feed, cut, slips: rollSlips(props.b, props.format, props.slips) });
+    const data = billJob(props.b, props.shop, { width: props.format === "58mm" ? 58 : 80, feedMm: feed, cut, slips: rollSlips(props.b, props.format, props.slips), joinCash: joinNow });
     desk.rawPrint({ deviceName: directPrinter("bill"), data })
       .then(() => { toast(`Printed ${props.b.no || "bill"} on ${directPrinter("bill")}`); props.onDone(); })
       .catch((e: any) => { toast(`Text printing failed (${e?.message || e}) — printing as a picture instead`, true); setAsText(false); });
     })();
   }, [feed]);
-  return copies === null || feed === null || asText !== false ? null : <PrintBillNow {...props} copies={copies} feed={feed} />;
+  return copies === null || feed === null || asText !== false ? null : <PrintBillNow {...props} copies={copies} feed={feed} joinCash={joinCash} />;
 }
 
-function PrintBillNow({ b, shop, format, onDone, copies = 1, feed = 0, slips }: { b: Bill; shop: Shop; format: PrintFormat; onDone: () => void; copies?: number; feed?: number; slips?: RollSlips }) {
-  const [extra] = useState(() => rollSlips(b, format, slips));
+function PrintBillNow({ b, shop, format, onDone, copies = 1, feed = 0, slips, joinCash = false }: { b: Bill; shop: Shop; format: PrintFormat; onDone: () => void; copies?: number; feed?: number; slips?: RollSlips; joinCash?: boolean }) {
+  const [all] = useState(() => rollSlips(b, format, slips));
+  // the cash slip joined below the bill on the same paper (Settings › Printing; owner, 8 Dec: blank paper at every cut)
+  const joined = joinCash && all.some(s => s.kind === "cash");
+  const extra = joined ? all.filter(s => s.kind !== "cash") : all;
   const [step, setStep] = useState(0);   // 0 = the bill, then each extra slip in turn
   usePrintJob(true, () => step < extra.length ? setStep(step + 1) : onDone(), b.id + format + copies + "#" + step, message => toast(message, true));
   // copies are for numbered tax invoices on sheets; a receipt, slip or estimate prints once
@@ -201,9 +209,9 @@ function PrintBillNow({ b, shop, format, onDone, copies = 1, feed = 0, slips }: 
   const width = format === "58mm" ? 58 : 80;
   const slip = step > 0 ? extra[step - 1] : undefined;
   const sheets = slip ? (slip.kind === "tag" ? <BagTag b={b} shop={shop} n={slip.n} width={width} feed={feed} /> : <CashSlip b={b} shop={shop} width={width} feed={feed} />) :
-    n === 1 ? <InvoiceSheet b={b} shop={shop} format={format} feed={feed} /> :
+    n === 1 ? <InvoiceSheet b={b} shop={shop} format={format} feed={feed} after={joined ? <CashSlipBody b={b} shop={shop} joined /> : undefined} /> :
     <>{COPY_NAMES.slice(0, n).map((c, i) => <div key={c} className="inv-copy-page" style={{ breakAfter: i < n - 1 ? "page" : "auto", pageBreakAfter: i < n - 1 ? "always" : "auto" }}><InvoiceSheet b={b} shop={shop} format={format} copy={c} /></div>)}</>;
-  const what = !slip ? (extra.length ? `bill (1 of ${extra.length + 1})` : "") : slip.kind === "tag" ? `bag tag ${slip.n} of ${carryBags(b)} (${step + 1} of ${extra.length + 1})` : `cash counter slip (${step + 1} of ${extra.length + 1})`;
+  const what = !slip ? (extra.length ? `bill (1 of ${extra.length + 1})` : "") : slip.kind === "tag" ? `bag tag ${slip.n} of ${carryBags(b)} (${step + 1} of ${extra.length + 1})` : `billing counter slip (${step + 1} of ${extra.length + 1})`;
   return <>{createPortal(<Fragment key={step}>{sheets}</Fragment>, document.getElementById("printroot")!)}<div className="print-notice" role="status">Print prepared · {b.no}{what ? " · " + what : ""}<button className="btn sm" onClick={onDone}>Close print</button></div></>;
 }
 
@@ -236,10 +244,14 @@ export function BagTag({ b, shop, n, width = 80, feed = 0 }: { b: Bill; shop: Sh
 
 /** The slip the billing counter hands to the cash counter: who, which bill, how much to collect. */
 export function CashSlip({ b, shop, width = 80, feed = 0 }: { b: Bill; shop: Shop; width?: number; feed?: number }) {
+  return <RollSlipSheet width={width} feed={feed} className="slip-cash"><CashSlipBody b={b} shop={shop} /></RollSlipSheet>;
+}
+function CashSlipBody({ b, shop, joined }: { b: Bill; shop: Shop; joined?: boolean }) {
   const billAmount = (value: number) => documentAmount(b, value);
   const d = due(b);
-  return <RollSlipSheet width={width} feed={feed} className="slip-cash">
-    <div className="slip-head"><span>{slipShop(b, shop)}</span><span>CASH COUNTER</span></div>
+  const body = <>
+    <div className="slip-head"><span>{slipShop(b, shop)}</span><span>BILLING COUNTER</span></div>
+    <div className="slip-c"><b>{saleLevel(b) === "retail" ? "RETAIL" : "WHOLESALE"}</b></div>
     <div className="slip-name">{b.party_name || "Walk-in / cash"}</div>
     {b.party_phone && <div className="slip-c">{b.party_phone}</div>}
     <div className="slip-row"><span>{docName(b)} No: <b>{b.no}</b></span><span>{slipDate(b.at)}</span></div>
@@ -250,7 +262,8 @@ export function CashSlip({ b, shop, width = 80, feed = 0 }: { b: Bill; shop: Sho
     {b.paid ? <div className="slip-amt"><span>Paid ({b.payments.filter(p => p.mode !== "credit").map(p => p.mode.toUpperCase()).join("+")})</span><span>-{billAmount(b.paid)}</span></div> : null}
     <div className="slip-collect"><span>{d > 0 ? "TO COLLECT" : d < 0 ? "RETURN" : "PAID"}</span><span>{billAmount(Math.abs(d))}</span></div>
     {b.prev_due ? <div className="slip-amt"><span>Previous balance</span><span>{billAmount(b.prev_due)}</span></div> : null}
-  </RollSlipSheet>;
+  </>;
+  return joined ? <div className="slip slip-cash slip-joined"><div className="slip-tear">{TEAR_LINE}</div>{body}</div> : body;
 }
 
 /* Owner, 3 Nov (voice): "the bill doesn't come all the way out — we press the feed button each time, and when it is

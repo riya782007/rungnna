@@ -258,7 +258,9 @@ export function PrintingCard() {
   const [copies, setCopies] = useState("1");
   const [ok, setOk] = useState("");
   const [lines, setLines] = useState<"item" | "full">("item");
+  const [joined, setJoined] = useState(true);
   useEffect(() => {
+    getSetting<boolean>("cash_slip_joined", true).then(v => setJoined(v !== false)).catch(() => {});
     getShop().then(s => setLines(s.bill_lines === "full" ? "full" : "item")).catch(() => {});
     getSetting("invoice_copies", 1).then(n => setCopies(String(n || 1)));
     getSetting("thermal_width", "80mm").then(setWidth);
@@ -295,6 +297,11 @@ export function PrintingCard() {
             const value = receiptFeed(e.target.value);
             try { await setSetting("receipt_feed", value); setFeed(value); done("Paper after bill saved"); } catch { toast("Could not save paper after bill", true); }
           }}>{RECEIPT_FEEDS.map(mm => <option key={mm} value={mm}>{mm ? mm + " mm" : "None"}</option>)}</select></Help>
+        <Help label="Billing counter slip (+ cash slip)" help="Joined: the slip prints at the end of the bill on the same paper, below a 'tear here' line — no extra cut, no blank paper at its top (8 Dec). Separate: the slip is cut as its own piece (more paper). Bag tags are always separate.">
+          <select className="in" value={joined ? "joined" : "separate"} onChange={async e => {
+            const v = e.target.value === "joined";
+            try { await setSetting("cash_slip_joined", v); setJoined(v); done(v ? "Slip joins the bill (saves paper)" : "Slip cut separately"); } catch { toast("Could not save", true); }
+          }}><option value="joined">Joined below the bill — saves paper</option><option value="separate">Separate piece (own cut)</option></select></Help>
         <Help label="Longest bill page the printer takes" help="A long bill is printed in pieces of this length. With the printer set to its long roll paper in Windows (Printer → Printing preferences → Paper size: 80 x 3276 mm), choose 1 m: each piece ends right after its last row, so there is no blank gap. Longer than 1 m in one piece is not offered: the roll printer loses part of such a long page and prints junk letters (24 Nov)">
           <select className="in" value={rollPg} onChange={async e => {
             const value = rollPage(e.target.value);
