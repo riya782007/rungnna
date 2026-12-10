@@ -39,3 +39,32 @@ describe("margin % on the printing screens (owner, 7 + 9 Dec)", () => {
     expect(priceFromCost(10000, rule).rate).toBeGreaterThan(22300); // +124% → ₹224
   });
 });
+
+import { checkBill, checkSummary } from "../src/lib/billCheck";
+import { linesFromText } from "../src/lib/purchase-photo";
+describe("owner, 10 Dec: line 21 F DOKIYA 262 — 12 × ₹53 read as 4 × ₹159", () => {
+  const L = (sr: string, qty: string, cost: string, amount: string) => ({ sr, item: "F DOKIYA", style: sr, color: "", unit: "PCS", hsn: "", qty, pack: "", stickers: "", cost, rate: "", amount }) as any;
+  const page = [L("20", "12", "98", "1176"), L("21", "12", "159", "636"), L("22", "4", "420", "1680")];
+  it("both readings make ₹636: flagged on the line, never silent", () => {
+    const c = checkBill(page);
+    expect(c.doubts.map(d => d.line)).toEqual([2]);
+    expect(c.doubts[0].why).toMatch(/4 pcs × ₹159 or 12 pcs × ₹53/);
+  });
+  it("the bill's Qty total settles it: 12 pieces at ₹53", () => {
+    const c = checkBill(page, undefined, undefined, "28");
+    expect(c.rows[1].qty).toBe("12"); expect(c.rows[1].cost).toBe("53"); expect(c.doubts).toEqual([]);
+    expect(c.pieces).toBe(28);
+  });
+  it("a Qty total that does not match is said in the summary", () => {
+    expect(checkSummary(checkBill([L("1", "12", "98", "1176")], undefined, undefined, "20"))).toMatch(/Qty total is 20 \(8 short\)/);
+  });
+});
+describe("owner, 10 Dec: tick lines by typing 1-15", () => {
+  const rows = Array.from({ length: 33 }, (_, i) => ({ review_id: "r" + i, sr: String(i + 1) }));
+  it("ranges and single numbers, by the bill's Sr.", () => {
+    expect(linesFromText("1-15", rows)).toHaveLength(15);
+    expect(linesFromText("15 to 20, 33", rows)).toEqual(["r14", "r15", "r16", "r17", "r18", "r19", "r32"]);
+    expect(linesFromText("abc", rows)).toBeNull();
+    expect(linesFromText("18-20", rows.slice(17).map(r => r))).toEqual(["r17", "r18", "r19"]);
+  });
+});

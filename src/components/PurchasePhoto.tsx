@@ -13,6 +13,7 @@ import { getRule, costCode, marginPct, withMargin, type PricingRule } from "../l
 import {
   preparePhotoRows, savePhotoPurchase, validatePhotoRows, pricePhotoRows, applyVendorTerms, repricePhotoRows, suspiciousCosts, restoreBillCosts,
   autoArticle, autoArticleCount, packsToPieces, piecesInPack, repairRows, splitForSave, billCheck, applyBillCheck, draftLabelProducts, combineRepeatedRows, keepRepeatsApart, byBoxes, unfinishedRow, labelCountFor, lineSignature, isSamePage, nextPageNo, continueSr, readDiscount, readMultiplier, readExtra, applyCosting, spreadExtra, costingOf, type PhotoRow,
+  linesFromText,
 } from "../lib/purchase-photo";
 import { applyPhotoQuantities, copyLineBelow, readCount, repeatPhotoCount, stickersPerPacket, type RepeatedCountField } from "../lib/purchase-quantities";
 import { purchaseLabelJobs } from "../lib/purchase-labels";
@@ -426,7 +427,7 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
         let proofNotes: string[] = [];
         const pre = (() => {
           const rs = rowsOf(out).map((r: any) => ({ item: String(r?.item ?? ""), style: String(r?.style ?? ""), color: "", unit: "PCS", hsn: "", qty: readCount(r?.qty), pack: "", stickers: "", cost: String(r?.cost ?? ""), rate: "", amount: String(r?.amount ?? ""), sr: String(r?.sr ?? "") }));
-          const c = checkBill(rs as any, String(out.invoice_total ?? ""), { amount: out.discount_amount, pct: out.discount_pct });
+          const c = checkBill(rs as any, String(out.invoice_total ?? ""), { amount: out.discount_amount, pct: out.discount_pct }, out.qty_total);
           const ns = rs.map(r => Number(r.sr)).filter(Number.isFinite);
           const gap = ns.length ? Math.max(...ns) - Math.min(...ns) + 1 > ns.length : false;
           const counted = Number(out.lines_on_bill) || 0;
@@ -468,7 +469,7 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
         readSoFar.current = [...readSoFar.current, ...raw];
         const total = text(out.invoice_total) || current.total || "";
         // the bill checked against itself (all pages so far): ditto marks written out, each line's amount, the Net
-        const checked = checkBill(readSoFar.current, total, { amount: out.discount_amount, pct: out.discount_pct });
+        const checked = checkBill(readSoFar.current, total, { amount: out.discount_amount, pct: out.discount_pct }, out.qty_total);
         // keep the bill's own cost on each line; a "selling rate" equal to the cost is just the supplier's price
         // read twice (owner's bill, 18 Oct: rate 170 = cost 170), so it is left for shop pricing to fill
         const asRead: PhotoRow[] = checked.rows.slice(before).map(({ amount: _a, box, ...r }) => ({ ...r, ...byBoxes(box, r.qty, r.pack), billCost: r.cost, rate: r.rate && Number(r.rate) === Number(r.cost) ? "" : r.rate }));
@@ -500,7 +501,7 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
           ...costing,
           billNo: keepNo ? current.billNo : printedNo || fallbackBillNo(text(out.bill_date), checked.net),
           autoBillNo: keepNo ? false : !printedNo,
-          check: { summary: checkSummary(checked), ok: checked.addsUp === true && !checked.doubts.length, fixes: checked.fixes, doubts: checked.doubts, ...(checked.factor ? { factor: checked.factor } : {}) },
+          check: { summary: checkSummary(checked), ok: checked.addsUp === true && !checked.doubts.length && (!checked.qtyTotal || checked.qtyTotal === checked.pieces), fixes: checked.fixes, doubts: checked.doubts, ...(checked.factor ? { factor: checked.factor } : {}) },
           warnings: [
             current.warnings,
             // owner, 29 Oct: "remove unnecessary text". Only what he must act on: the supplier/buyer chatter and the
@@ -1003,7 +1004,7 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
           (document.querySelector(`input[aria-label="style line ${i + 1}"]`) as HTMLInputElement | null)?.focus();
         }}>{x.style} on Sr. {x.lines.join(" & ")}</button>)}
       </div>}
-      <div className="selection-bar"><SelectAll ids={d.rows.map(r => r.review_id!)} selected={selection} onChange={setSelection} label="Select all purchase lines" /><span className="sm">{d.rows.filter(r => selection.has(r.review_id!)).length} selected</span><DeleteButton className="btn sm bad" disabled={busy || !d.rows.some(r => selection.has(r.review_id!))} onDelete={() => removeRows(d.rows.filter(r => selection.has(r.review_id!)).map(r => r.review_id!))}>Delete selected</DeleteButton><button type="button" className="btn sm" style={{ marginLeft: "auto" }} title="Copies the box above into the box the cursor is in (Ctrl+D). With lines ticked: copies this box to all of them." onMouseDown={e => e.preventDefault()} onClick={() => copyAbove()}>⇩ Same as above</button>
+      <div className="selection-bar"><SelectAll ids={d.rows.map(r => r.review_id!)} selected={selection} onChange={setSelection} label="Select all purchase lines" /><LinePicker rows={d.rows} onPick={ids => setSelection(new Set(ids))} /><span className="sm">{d.rows.filter(r => selection.has(r.review_id!)).length} selected</span><DeleteButton className="btn sm bad" disabled={busy || !d.rows.some(r => selection.has(r.review_id!))} onDelete={() => removeRows(d.rows.filter(r => selection.has(r.review_id!)).map(r => r.review_id!))}>Delete selected</DeleteButton><button type="button" className="btn sm" style={{ marginLeft: "auto" }} title="Copies the box above into the box the cursor is in (Ctrl+D). With lines ticked: copies this box to all of them." onMouseDown={e => e.preventDefault()} onClick={() => copyAbove()}>⇩ Same as above</button>
         <button type="button" className="btn sm" title="Put the lines in order of their Bill Sr. number" onClick={() => { const n = (r: PhotoRow, i: number) => /^\d+$/.test((r.sr || "").trim()) ? Number(r.sr) : 1e6 + i; set({ rows: draftRef.current.rows.map((r, i) => [r, n(r, i)] as const).sort((x, y) => x[1] - y[1]).map(x => x[0]) }); toast("Lines put in Bill Sr. order"); }}>Sort by Bill Sr.</button>
         <span className="xs mut keys-hint" title="↑↓ lines · ←→ fields · Enter on the last line: next line, copied · Space select · Shift+↑↓ range">Ctrl+D: same as the line above · Ctrl+Enter: approve &amp; print</span></div>
       <datalist id="purchase-item-names">{itemChoices.map(n => <option key={n} value={n} />)}</datalist>
@@ -1066,7 +1067,7 @@ export default function PurchasePhoto({ by, camera = false, typed = false }: { b
             } catch (e: any) { setError(e.message); }
           }}>{selection.size ? `Apply to ${selection.size} ticked line${selection.size === 1 ? "" : "s"}` : `Apply to all ${d.rows.length} lines`}</button>
         </div>
-        <div className="xs mut">For goods that need more than one sticker (one on the piece, one on its box…). Tick lines in the list to change only those. The Stickers box on any line can still be typed by hand.</div>
+        <div className="xs mut">For goods that need more than one sticker (one on the piece, one on its box…). Tick lines — or type their numbers in "Lines" above the list, e.g. 1-15 — to change only those. The Stickers box on any line can still be typed by hand.</div>
         {quantityNote && <div className="sm ok-text" role="status">✓ {quantityNote}</div>}
       </fieldset>
 
@@ -1202,6 +1203,21 @@ export function MarginRow({ rule, shop, disabled, onChange }: { rule: PricingRul
   </div>;
 }
 
+/* "Lines: 1-15" ticks those lines — no clicking one by one (owner, 10 Dec). */
+function LinePicker({ rows, onPick }: { rows: PhotoRow[]; onPick: (ids: string[]) => void }) {
+  const [text, setText] = useState("");
+  const pick = () => {
+    if (!text.trim()) return;
+    const ids = linesFromText(text, rows);
+    if (!ids) { toast("Type line numbers like 1-15, 20, 22-24", true); return; }
+    onPick(ids); toast(ids.length ? `${ids.length} line${ids.length === 1 ? "" : "s"} ticked (${text.trim()})` : "No line has those numbers", !ids.length);
+  };
+  return <label className="row sm" style={{ gap: 4, alignItems: "center" }}>Lines
+    <input className="in mono" style={{ width: 130 }} value={text} placeholder="e.g. 1-15, 20" aria-label="Tick lines by number"
+      onChange={e => setText(e.target.value.replace(/[^0-9,\s\-–to]/gi, ""))} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); pick(); } }} />
+    <button type="button" className="btn sm" onClick={pick}>Tick</button></label>;
+}
+
 /* Change one field on every line, or only on the ticked lines, in one go (owner, 21/10):
    Reference Code, Item name, Colour, Unit. Nobody has to edit line after line. */
 type BulkField = "entry_code" | "item" | "color" | "unit" | "collection" | "material";
@@ -1227,7 +1243,7 @@ function BulkEdit({ rows, selection, disabled, onApply }: { rows: PhotoRow[]; se
       <button type="button" className="btn" disabled={!picked} onClick={() => go(new Set(rows.filter(r => selection.has(r.review_id!)).map(r => r.review_id!)), picked)}>Apply to {picked || "ticked"} selected</button>
       <button type="button" className="btn p" disabled={!rows.length} onClick={() => go(null, rows.length)}>Apply to all {rows.length} lines</button>
     </div>
-    <div className="xs mut">Tick lines in the first column (or Select all, Space / Shift+↑↓) to change only those. Changing the item name or unit clears that line's old-software code so the right one is used.</div>
+    <div className="xs mut">Tick lines in the first column, or type their numbers in "Lines" above the list (e.g. 1-15, 20), to change only those. Changing the item name or unit clears that line's old-software code so the right one is used.</div>
   </fieldset>;
 }
 

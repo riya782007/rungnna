@@ -492,3 +492,20 @@ export function applyBillCheck(rows: PhotoRow[], c: BillCheck): PhotoRow[] {
     return { ...r, cost: money2(r.cost, c.pack), ...(r.billCost ? { billCost: money2(r.billCost, c.pack) } : {}), rate: "" };
   });
 }
+
+/* Owner, 10 Dec 11:08 (video): "instead of ticking, let me write here which numbers — 1 to 15, then 15 to 20 — and
+   change them". "1-15, 20, 22-24" → the ids of those lines, by the bill's own Sr. when the line has one, else by its
+   position on the screen. Returns null when the text is not a list of numbers and ranges. */
+export function linesFromText(text: string, rows: { review_id?: string; sr?: string }[]): string[] | null {
+  const parts = text.replace(/\s*(?:to|–|-)\s*/gi, "-").split(/[,\s]+/).map(p => p.trim()).filter(Boolean);
+  if (!parts.length) return null;
+  const spans: [number, number][] = [];
+  for (const p of parts) {
+    const m = /^(\d{1,4})(?:\s*(?:-|–|to)\s*(\d{1,4}))?$/i.exec(p);
+    if (!m) return null;
+    const a = Number(m[1]), b = m[2] ? Number(m[2]) : a;
+    spans.push([Math.min(a, b), Math.max(a, b)]);
+  }
+  const hit = (n: number) => spans.some(([a, b]) => n >= a && n <= b);
+  return rows.filter((r, i) => { const sr = /^\d+$/.test((r.sr || "").trim()) ? Number(r.sr) : i + 1; return hit(sr); }).map(r => r.review_id!).filter(Boolean);
+}
