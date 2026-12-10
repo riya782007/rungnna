@@ -88,7 +88,9 @@ const lines = page => page.locator(".pos-lines tbody tr.ln").count();
     const per = (Date.now() - t) / 30; must(per < 1500, `scan took ${Math.round(per)} ms each`);
   });
   await step(page, "estimate: save and print (one roll piece); short warning for billed-without-stock", async () => {
-    await page.getByRole("button", { name: /^Print estimate/ }).click(); await page.waitForTimeout(2500);
+    await page.getByRole("button", { name: /^Print estimate/ }).click();
+    // 10 Dec: the Print button asks first — Enter on the focused "Print" answers it
+    await page.getByRole("dialog").getByRole("button", { name: /^Print estimate/i }).waitFor(); await page.keyboard.press("Enter"); await page.waitForTimeout(2500);
     const body = await page.locator("body").innerText();
     must(!/more than recorded\),.*more than recorded\),.*more than recorded\)/.test(body), "long red list of items on screen");
     must(/Saved|EST\//.test(body), "no saved estimate number");

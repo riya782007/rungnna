@@ -297,11 +297,12 @@ export function PrintingCard() {
             const value = receiptFeed(e.target.value);
             try { await setSetting("receipt_feed", value); setFeed(value); done("Paper after bill saved"); } catch { toast("Could not save paper after bill", true); }
           }}>{RECEIPT_FEEDS.map(mm => <option key={mm} value={mm}>{mm ? mm + " mm" : "None"}</option>)}</select></Help>
-        <Help label="Billing counter slip (+ cash slip)" help="Joined: the slip prints at the end of the bill on the same paper, below a 'tear here' line — no extra cut, no blank paper at its top (8 Dec). Separate: the slip is cut as its own piece (more paper). Bag tags are always separate.">
+        <Help label="Billing counter slip (+ cash slip)" help="Joined: the slip prints right after the bill — no blank paper (8 Dec). With the cutter gap measured below (bills as text), the printer cuts it off; otherwise a 'tear here' line. On a computer without a bill printer chosen (Print box), the slip is cut on its own. Separate: the slip is cut as its own piece (more paper). Bag tags are always separate.">
           <select className="in" value={joined ? "joined" : "separate"} onChange={async e => {
             const v = e.target.value === "joined";
             try { await setSetting("cash_slip_joined", v); setJoined(v); done(v ? "Slip joins the bill (saves paper)" : "Slip cut separately"); } catch { toast("Could not save", true); }
           }}><option value="joined">Joined below the bill — saves paper</option><option value="separate">Separate piece (own cut)</option></select></Help>
+        <CutterGap />
         <Help label="Longest bill page the printer takes" help="A long bill is printed in pieces of this length. With the printer set to its long roll paper in Windows (Printer → Printing preferences → Paper size: 80 x 3276 mm), choose 1 m: each piece ends right after its last row, so there is no blank gap. Longer than 1 m in one piece is not offered: the roll printer loses part of such a long page and prints junk letters (24 Nov)">
           <select className="in" value={rollPg} onChange={async e => {
             const value = rollPage(e.target.value);
@@ -401,4 +402,25 @@ function WaViaPhone() {
   const [on, setOn] = useState(viaPhone());
   return <Switch on={on} onChange={v => { setViaPhone(v); setOn(v); toast(v ? "WhatsApp bills from this computer go to the shop phone" : "WhatsApp opens on this computer"); }}
     label="WhatsApp from the shop phone" hint="This computer has no WhatsApp: the WhatsApp button sends the bill to the shop phone, which shows 'bills to send' — one tap each." />;
+}
+
+/* Owner, 10 Dec (photo): "cut the slip, don't make us tear it — and no blank paper". The cutter sits a fixed distance
+   above the print head; measured once here, bills as text cut the slip off exactly between bill and slip. */
+function CutterGap() {
+  const [mm, setMm] = useState("");
+  useEffect(() => { void getSetting<number>("cutter_gap_mm", 0).then(v => setMm(v ? String(v) : "")); }, []);
+  const desk = typeof window !== "undefined" ? (window as any).rungnnaDesktop : undefined;
+  const save = async (v: string) => {
+    const n = Number(v);
+    if (v.trim() && (!Number.isFinite(n) || n < 5 || n > 120)) { toast("Cutter gap is a number of mm, 5 to 120", true); return; }
+    try { await setSetting("cutter_gap_mm", v.trim() ? Math.round(n) : 0); toast(v.trim() ? `Cutter gap ${Math.round(n)} mm — the billing slip is cut, no blank paper` : "Cutter gap cleared — the slip keeps the tear line"); } catch { toast("Could not save", true); }
+  };
+  return <Help label="Cutter gap (mm) — cut the billing slip without blank paper" help="Press Print test: a strip with marks 0–100 mm comes out, cut. Type the LAST number at the bottom edge of that piece. Then a joined billing slip is cut off right below the bill, with no blank paper (needs bills as text on this computer). Empty = tear line.">
+    <div className="row" style={{ gap: 6 }}>
+      <input className="in mono" style={{ width: 90 }} inputMode="numeric" value={mm} placeholder="e.g. 44" onChange={e => setMm(e.target.value.replace(/\D/g, "").slice(0, 3))} onBlur={() => void save(mm)} onKeyDown={e => { if (e.key === "Enter") void save(mm); }} />
+      {desk?.rawPrint && directPrinter("bill") ? <button type="button" className="btn sm" onClick={async () => {
+        try { const { cutterTestJob } = await import("../lib/escpos"); await desk.rawPrint({ deviceName: directPrinter("bill"), data: cutterTestJob() }); toast("Test strip sent — read the last number at the bottom edge of the cut piece"); } catch (e: any) { toast("Could not print: " + (e?.message || e), true); }
+      }}>Print test</button> : <span className="xs mut">Choose the bill printer above (Print straight to → Bills) to print the test.</span>}
+    </div>
+  </Help>;
 }

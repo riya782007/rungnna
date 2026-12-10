@@ -141,6 +141,9 @@ export function receiptLines(b: Bill, shop: Shop, width = 48): Line[] {
   return out;
 }
 
+/** RTL or WHL — the sale level on the billing counter slip (owner, 10 Dec). */
+export const levelCode = (b: Bill) => saleLevel(b) === "retail" ? "RTL" : "WHL";
+
 /** Bag tag and cash-counter slip, as text. */
 export function slipLines(b: Bill, shop: Shop, slip: { kind: "tag"; n: number } | { kind: "cash" }, width = 48): Line[] {
   const W = width, out: Line[] = [], add = (t: string, o: Omit<Line, "t"> = {}) => out.push({ t: ascii(t), ...o });
@@ -148,9 +151,9 @@ export function slipLines(b: Bill, shop: Shop, slip: { kind: "tag"; n: number } 
   const head = b.bill_type === "estimate" ? (shop.name || "").split(/\s+/).filter(w => /^[A-Za-z]/.test(w) && !/^(and|co\.?|company)$/i.test(w)).slice(0, 3).map(w => w[0]).join("").toUpperCase() : shop.name;
   const two = (l: string, r: string) => pair(l, r, W).forEach(x => add(x));
   // Owner, 8 Dec 16:53 (voice): "instead of cash counter this will be billing counter", and the slip says retail or wholesale
-  two(head, slip.kind === "tag" ? "BAG TAG" : "BILLING COUNTER");
+  // Owner, 10 Dec 12:49 (voice): not the whole word on its own line — just RTL / WHL, on the top line
+  two(slip.kind === "cash" ? `${head}  ${levelCode(b)}` : head, slip.kind === "tag" ? "BAG TAG" : "BILLING COUNTER");
   add("-".repeat(W));
-  if (slip.kind === "cash") add(saleLevel(b) === "retail" ? "RETAIL" : "WHOLESALE", { bold: true, center: true });
   if (slip.kind === "tag") add(`BAG ${slip.n} OF ${carryBags(b)}`, { big: true, bold: true, center: true });
   wrap(b.party_name || "Walk-in / cash", W).forEach(x => add(x, { bold: true, center: slip.kind === "tag" }));
   if (b.party_phone) add(b.party_phone, { center: slip.kind === "tag" });
@@ -171,7 +174,7 @@ export function slipLines(b: Bill, shop: Shop, slip: { kind: "tag"; n: number } 
 }
 
 /** Lines → printer bytes: initialise, the lines, a QR if asked, blank paper, one cut. */
-export function escpos(lines: Line[], o: { feedMm?: number; cut?: ReceiptCut; qr?: string; qrCaption?: string; tail?: Line[] } = {}): Uint8Array {
+export function escpos(lines: Line[], o: { feedMm?: number; cut?: ReceiptCut; qr?: string; qrCaption?: string; tail?: Line[]; cutAheadMm?: number } = {}): Uint8Array {
   const bytes: number[] = [ESC, 0x40, ESC, 0x74, 0x00];        // reset; code page 437 (plain ASCII is the same in all)
   const text = (s: string) => { for (const ch of s) bytes.push(ch.charCodeAt(0) & 0x7f); };
   for (const l of lines) {
@@ -192,12 +195,28 @@ export function escpos(lines: Line[], o: { feedMm?: number; cut?: ReceiptCut; qr
     if (o.qrCaption) { text(ascii(o.qrCaption)); bytes.push(0x0a); }
     bytes.push(ESC, 0x61, 0);
   }
+  /* Owner, 10 Dec 12:49 (voice + photo): "tearing by hand won't come out straight — cut it here", and no blank paper.
+     The cutter sits a fixed distance above the print head (measured once: Settings › Bill printing › Cutter gap).
+     The slip is printed straight after the bill, and the cut is sent the moment the paper between them reaches the
+     cutter — while the slip is still printing. Every line's height is fixed (ESC 3), so the moment is known to a dot.
+     Without a measured gap the slip keeps the tear line. */
+  const gapDots = o.cutAheadMm && o.cutAheadMm >= 5 && o.cutAheadMm <= 120 && o.cut !== "manual" ? Math.round(o.cutAheadMm * 8) : 0;
+  let y = 0, pending = !!gapDots && !!o.tail?.length;
+  const feedDots = (n: number) => { for (let left = Math.round(n); left > 0; left -= 255) bytes.push(ESC, 0x4a, Math.min(255, left)); y += Math.max(0, Math.round(n)); };
+  const cutNow = () => { feedDots(gapDots - y); bytes.push(GS, 0x56, o.cut === "full" ? 0x00 : 0x01); pending = false; };
+  if (pending) feedDots(24);                                      // 3 mm under the bill; the cut falls here
+  y = 0;
+  if (pending) feedDots(24);                                      // and 3 mm above the slip
   for (const l of o.tail || []) {                                // a slip joined below (cash slip on the same paper)
-    bytes.push(ESC, 0x61, l.center ? 1 : l.right ? 2 : 0, ESC, 0x45, l.bold ? 1 : 0, GS, 0x21, l.big ? 0x11 : 0x00);
-    text(l.t); bytes.push(0x0a);
+    const h = l.big ? 60 : 30;                                   // dots this line moves the paper (set just below)
+    if (pending && y + h > gapDots) cutNow();
+    bytes.push(ESC, 0x33, h, ESC, 0x61, l.center ? 1 : l.right ? 2 : 0, ESC, 0x45, l.bold ? 1 : 0, GS, 0x21, l.big ? 0x11 : 0x00);
+    text(l.t); bytes.push(0x0a); y += h;
   }
-  bytes.push(GS, 0x21, 0, ESC, 0x45, 0, ESC, 0x61, 0);
-  const feed = Math.max(0, Math.round((o.feedMm ?? 25) / 0.125));          // dots (8 per mm)
+  if (pending) cutNow();                                          // a slip shorter than the gap: cut once it is past
+  bytes.push(ESC, 0x32, GS, 0x21, 0, ESC, 0x45, 0, ESC, 0x61, 0);
+  // with a measured cutter gap the last piece must also clear the cutter, or the cut would go through the slip
+  const feed = Math.max(0, Math.round((o.feedMm ?? 25) / 0.125), gapDots ? gapDots + 24 : 0);          // dots (8 per mm)
   for (let left = feed; left > 0; left -= 255) bytes.push(ESC, 0x4a, Math.min(255, left));
   if (o.cut !== "manual") bytes.push(GS, 0x56, o.cut === "full" ? 0x00 : 0x01);
   return Uint8Array.from(bytes);
@@ -210,15 +229,33 @@ export function escpos(lines: Line[], o: { feedMm?: number; cut?: ReceiptCut; qr
    "joined" (the default, Settings › Printing) the cash slip prints on the bill's own paper below a tear line, and
    the job has one cut less. Bag tags stay separate pieces — they are stuck on the bags. */
 export const TEAR_LINE = "- - - - - - tear here / yahan se phaadein - - - - - -";
-export function billJob(b: Bill, shop: Shop, o: { width: 80 | 58; feedMm: number; cut: ReceiptCut; slips?: ({ kind: "tag"; n: number } | { kind: "cash" })[]; joinCash?: boolean }): Uint8Array {
+export function billJob(b: Bill, shop: Shop, o: { width: 80 | 58; feedMm: number; cut: ReceiptCut; slips?: ({ kind: "tag"; n: number } | { kind: "cash" })[]; joinCash?: boolean; cutterGapMm?: number }): Uint8Array {
   const W = o.width === 58 ? 32 : 48;
   const d = due(b), money = b.bill_type !== "challan" && b.bill_type !== "return";
   const payTo = money && d > 0 ? qrAccount(b, shop) : undefined;
   const joined = !!o.joinCash && (o.slips || []).some(s => s.kind === "cash");
-  const tail: Line[] = joined ? [{ t: "" }, { t: ascii(TEAR_LINE).slice(0, W), center: true }, { t: "" }, ...slipLines(b, shop, { kind: "cash" }, W)] : [];
-  const parts = [escpos(receiptLines(b, shop, W), { feedMm: o.feedMm, cut: o.cut, tail, ...(payTo ? { qr: upiLink(payTo, shop.name, d, b.no), qrCaption: `Scan to pay ${documentAmount(b, d)} - UPI: ${payTo.upi}` } : {}) })];
+  const cutAhead = joined && o.cut !== "manual" && (o.cutterGapMm || 0) >= 5 ? o.cutterGapMm : undefined;
+  const tail: Line[] = !joined ? [] : cutAhead ? slipLines(b, shop, { kind: "cash" }, W) : [{ t: "" }, { t: ascii(TEAR_LINE).slice(0, W), center: true }, { t: "" }, ...slipLines(b, shop, { kind: "cash" }, W)];
+  const parts = [escpos(receiptLines(b, shop, W), { feedMm: o.feedMm, cut: o.cut, tail, cutAheadMm: cutAhead, ...(payTo ? { qr: upiLink(payTo, shop.name, d, b.no), qrCaption: `Scan to pay ${documentAmount(b, d)} - UPI: ${payTo.upi}` } : {}) })];
   for (const s of (o.slips || []).filter(s => !(joined && s.kind === "cash"))) parts.push(escpos(slipLines(b, shop, s, W), { feedMm: o.feedMm, cut: o.cut, ...(s.kind === "tag" ? { qr: bagPayload({ billId: b.id, number: s.n }) } : {}) }));
   const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let at = 0;
   for (const p of parts) { all.set(p, at); at += p.length; }
   return all;
+}
+
+/* Measuring the cutter gap once (owner, 10 Dec). Marks every 4 mm, numbered by their distance from the print head,
+   then a cut with no feed: the cut lands as far above the head as the cutter is. The last number at the bottom edge
+   of the piece that comes out is the gap. */
+export function cutterTestJob(cut: ReceiptCut = "partial"): Uint8Array {
+  const bytes: number[] = [ESC, 0x40, ESC, 0x61, 0, ESC, 0x33, 32];
+  const text = (s: string) => { for (const ch of s) bytes.push(ch.charCodeAt(0) & 0x7f); bytes.push(0x0a); };
+  text("CUTTER GAP TEST - read the LAST number");
+  text("at the bottom edge of this piece and type");
+  text("it in Settings > Bill printing > Cutter gap");
+  for (let mm = 100; mm >= 0; mm -= 4) text(`${String(mm).padStart(3)} mm ${"-".repeat(30)}`);
+  bytes.push(GS, 0x56, cut === "full" ? 0x00 : 0x01);              // cut here, no feed
+  bytes.push(ESC, 0x32);
+  for (let left = 960; left > 0; left -= 255) bytes.push(ESC, 0x4a, Math.min(255, left));   // push the rest out
+  bytes.push(GS, 0x56, cut === "full" ? 0x00 : 0x01);
+  return Uint8Array.from(bytes);
 }

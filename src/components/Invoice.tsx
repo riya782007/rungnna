@@ -187,14 +187,15 @@ export function PrintBill(props: { b: Bill; shop: Shop; format: PrintFormat; onD
     if (roll && desk?.rawPrint && desk?.printers && !directPrinter("bill")) await guessPrinter("bill", desk);
     if (!roll || !textBills()) { setAsText(false); return; }
     const joinNow = await getSetting<boolean>("cash_slip_joined", true).then(v => v !== false).catch(() => true);
+    const gapMm = await getSetting<number>("cutter_gap_mm", 0).then(v => Number(v) || 0).catch(() => 0);
     setAsText(true);
-    const data = billJob(props.b, props.shop, { width: props.format === "58mm" ? 58 : 80, feedMm: feed, cut, slips: rollSlips(props.b, props.format, props.slips), joinCash: joinNow });
+    const data = billJob(props.b, props.shop, { width: props.format === "58mm" ? 58 : 80, feedMm: feed, cut, slips: rollSlips(props.b, props.format, props.slips), joinCash: joinNow, cutterGapMm: gapMm });
     desk.rawPrint({ deviceName: directPrinter("bill"), data })
       .then(() => { toast(`Printed ${props.b.no || "bill"} on ${directPrinter("bill")}`); props.onDone(); })
       .catch((e: any) => { toast(`Text printing failed (${e?.message || e}) — printing as a picture instead`, true); setAsText(false); });
     })();
   }, [feed]);
-  return copies === null || feed === null || asText !== false ? null : <PrintBillNow {...props} copies={copies} feed={feed} joinCash={joinCash} />;
+  return copies === null || feed === null || asText !== false ? null : <PrintBillNow {...props} copies={copies} feed={feed} joinCash={joinCash && !!directPrinter("bill")} />;
 }
 
 function PrintBillNow({ b, shop, format, onDone, copies = 1, feed = 0, slips, joinCash = false }: { b: Bill; shop: Shop; format: PrintFormat; onDone: () => void; copies?: number; feed?: number; slips?: RollSlips; joinCash?: boolean }) {
@@ -250,8 +251,7 @@ function CashSlipBody({ b, shop, joined }: { b: Bill; shop: Shop; joined?: boole
   const billAmount = (value: number) => documentAmount(b, value);
   const d = due(b);
   const body = <>
-    <div className="slip-head"><span>{slipShop(b, shop)}</span><span>BILLING COUNTER</span></div>
-    <div className="slip-c"><b>{saleLevel(b) === "retail" ? "RETAIL" : "WHOLESALE"}</b></div>
+    <div className="slip-head"><span>{slipShop(b, shop)} &nbsp;{saleLevel(b) === "retail" ? "RTL" : "WHL"}</span><span>BILLING COUNTER</span></div>
     <div className="slip-name">{b.party_name || "Walk-in / cash"}</div>
     {b.party_phone && <div className="slip-c">{b.party_phone}</div>}
     <div className="slip-row"><span>{docName(b)} No: <b>{b.no}</b></span><span>{slipDate(b.at)}</span></div>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { slipLines, billJob } from "../src/lib/escpos";
+import { slipLines, billJob, escpos } from "../src/lib/escpos";
 import { newBill, fixLine, totals, DEFAULT_SHOP } from "../src/lib/billing";
 import { DEFAULT_RULE, marginPct, withMargin, priceFromCost } from "../src/lib/pricing";
 import type { BillLine } from "../src/lib/db";
@@ -13,8 +13,10 @@ const text = (d: Uint8Array) => String.fromCharCode(...d);
 describe("billing counter slip (owner, 8 Dec)", () => {
   it("says BILLING COUNTER and retail or wholesale", () => {
     const r = slipLines(bill("retail"), shop, { kind: "cash" }).map(l => l.t).join("\n");
-    expect(r).toContain("BILLING COUNTER"); expect(r).not.toContain("CASH COUNTER"); expect(r).toContain("RETAIL");
-    expect(slipLines(bill("wholesale"), shop, { kind: "cash" }).map(l => l.t).join("\n")).toContain("WHOLESALE");
+    expect(r).toContain("BILLING COUNTER"); expect(r).not.toContain("CASH COUNTER");
+    expect(slipLines(bill("retail"), shop, { kind: "cash" })[0].t).toMatch(/^RJ RTL\s+BILLING COUNTER$/);   // 10 Dec: RTL / WHL on the top line
+    expect(slipLines(bill("wholesale"), shop, { kind: "cash" })[0].t).toMatch(/^RJ WHL\s+BILLING COUNTER$/);
+    expect(r).not.toContain("RETAIL");
   });
   it("joined: the slip is on the bill's paper below a tear line — one cut less", () => {
     const b = bill("wholesale"), slips = [{ kind: "tag" as const, n: 1 }, { kind: "cash" as const }];
@@ -66,5 +68,29 @@ describe("owner, 10 Dec: tick lines by typing 1-15", () => {
     expect(linesFromText("15 to 20, 33", rows)).toEqual(["r14", "r15", "r16", "r17", "r18", "r19", "r32"]);
     expect(linesFromText("abc", rows)).toBeNull();
     expect(linesFromText("18-20", rows.slice(17).map(r => r))).toEqual(["r17", "r18", "r19"]);
+  });
+});
+
+describe("owner, 10 Dec: cut the slip off below the bill, no blank paper", () => {
+  it("with the cutter gap measured, the cut is sent mid-slip, exactly when the space under the bill reaches the cutter", () => {
+    const J = (n: number) => [0x1b, 0x4a, n];
+    const d = Array.from(escpos([{ t: "BILL" }], { feedMm: 25, cut: "partial", cutAheadMm: 10, tail: [{ t: "S1" }, { t: "S2" }, { t: "S3" }] }));
+    const at = (seq: number[], from = 0) => { for (let i = from; i <= d.length - seq.length; i++) if (seq.every((x, k) => d[i + k] === x)) return i; return -1; };
+    const bill = at([66, 73, 76, 76, 0x0a]);
+    // 3 mm under the bill (the cut line), 3 mm more, S1 (30 dots) = 54; S2 would pass 80 → feed 26 and cut, then S2
+    const s1 = at([83, 49, 0x0a]), s2 = at([83, 50, 0x0a]), cut = at([0x1d, 0x56, 1]);
+    expect(at([...J(24), ...J(24)], bill)).toBeGreaterThan(bill);
+    expect(s1).toBeGreaterThan(bill);
+    expect(at([...J(26), 0x1d, 0x56, 1], s1)).toBe(cut - 3);
+    expect(cut).toBeLessThan(s2);
+    expect(at([0x1d, 0x56, 1], cut + 1)).toBeGreaterThan(s2);     // and the final cut after the slip
+  });
+  it("in a bill job: no tear line, two cuts, and the end clears the cutter", () => {
+    const d = billJob(bill("wholesale"), shop, { width: 80, feedMm: 25, cut: "partial", slips: [{ kind: "cash" }], joinCash: true, cutterGapMm: 44 });
+    expect(text(d)).not.toContain("tear here"); expect(cuts(d)).toBe(2);
+  });
+  it("without a measured gap the tear line stays", () => {
+    const t = text(billJob(bill("retail"), shop, { width: 80, feedMm: 25, cut: "partial", slips: [{ kind: "cash" }], joinCash: true }));
+    expect(t).toContain("tear here");
   });
 });

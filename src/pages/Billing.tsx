@@ -6,7 +6,7 @@ import { rupees } from "../lib/format";
 import { partyBalance } from "../lib/ledger";
 import { companyKindNow, typeForCompany, estimatesOnly } from "../lib/scope";
 import { upiAccounts, qrAccount, NO_QR, type UpiAccount } from "../lib/upi";
-import { askText } from "../components/AskHost";
+import { askText, askChoice } from "../components/AskHost";
 import { activeDraftKey, readActiveDraft, parkBillingDraft, resumeBillingDraft } from "../lib/billing-drafts";
 import { publicOrigin } from "../lib/platform";
 import { DeleteButton } from "../components/DeleteButton";
@@ -938,7 +938,12 @@ export default function Billing({ args }: { args: string[] }) {
             }}>Floors · KOT</button>
             <PickStatus billId={b.id} />
             <button className="btn p" disabled={saving} title={"Saves to Bills → " + (b.bill_type === "estimate" ? "Estimates" : b.bill_type === "gst" ? "Tax invoices" : "Challans")} onClick={() => doSave(false)}>{saving ? "Saving…" : `Save ${documentName}`}</button>
-            <button className="btn dk" disabled={saving} onClick={() => doSave(true)}>Print {documentName}</button>
+            {/* Owner, 10 Dec 12:51 (voice): a click on Print by mistake finished the bill while items were still to be added.
+                The button now asks once: Enter prints, Esc goes back to the bill to keep adding. F9 still needs two presses. */}
+            <button className="btn dk" disabled={saving} onClick={async () => {
+              if (await askChoice(`Print this ${documentName.toLowerCase()} now?\nEnter = Print · Esc = back to the bill`, [`Print ${documentName}`, "Back to the bill — add more items"]) !== `Print ${documentName}`) return;
+              doSave(true);
+            }}>Print {documentName}</button>
             <button className="btn g" disabled={saving} onClick={() => doSave(false, true)}>WhatsApp · F10</button>
             <span className="pos-actions-bags">
               {/* Owner, 26 Oct: bags are counted by hand — the bag tags say "BAG 1 OF 2" from this, not from the boxes */}
